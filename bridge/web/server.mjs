@@ -4,16 +4,28 @@
  *
  * Runs an HTTP server strictly on 127.0.0.1 (never 0.0.0.0). The web app asks
  * it to browse pages and, after the user approves an action card, to click /
- * type / submit. The browser it controls is isolated from the user's own
- * browser profile and only ever reaches domains on a default-deny allowlist.
+ * type / submit. It only ever reaches domains on a default-deny allowlist.
+ *
+ * Two browser modes:
+ *   - Default (launch): Playwright starts an isolated browser with a fresh
+ *     context (no user cookies/logins, downloads refused, service workers
+ *     blocked). Every request goes through context.route allowlist checks.
+ *   - CDP mode (WEB_BRIDGE_CDP=true): attaches to a real Chrome the user
+ *     started with --remote-debugging-port on a DEDICATED --user-data-dir
+ *     (see bridge/launch_cdp.cmd; Chrome 136+ refuses remote debugging on the
+ *     default profile). Logins in that dedicated profile persist. Only tabs
+ *     this bridge opens get page-scoped allowlist routes; the user's own tabs
+ *     in that profile are left alone. The hard denylist and approval cards
+ *     still apply, and the URL host is checked after every navigation/action.
  *
  * Endpoints
- *   GET  /health  -> {"ok": true, "service": "ultron-web-bridge", "allowlist": [...]}
+ *   GET  /health  -> {"ok": true, "service": "ultron-web-bridge", "allowlist": [...],
+ *                    "browser": "...", "cdp": {"enabled", "endpoint", "attached"}}
  *   POST /browse  -> {url?}                     header: X-Action-Token
  *                    navigates (or refreshes) -> {ok, url, title, snapshot, text, screenshot}
  *   POST /act     -> {op: click|type|submit|back, ref?, text?}
  *                    guarded page action -> same page bundle, or 403 {code: "BLOCKED"}
- *   POST /close   -> closes the Playwright browser
+ *   POST /close   -> closes the Playwright browser, or detaches in CDP mode
  *
  * Config (.env.local in the repo root; real env vars override):
  *   VITE_ACTION_BRIDGE_TOKEN / ACTION_BRIDGE_TOKEN   shared token (required)
@@ -23,15 +35,21 @@
  *                                                    (unset = safe defaults, empty = deny all)
  *   WEB_BRIDGE_HEADLESS                              "false" to show the browser
  *   WEB_BRIDGE_BROWSER                               chromium | chrome | msedge
+ *   WEB_BRIDGE_CDP                                   "true" = attach over CDP instead of launching
+ *   WEB_BRIDGE_CDP_ENDPOINT                          default http://127.0.0.1:9222 (loopback only)
  *
  * Security notes
  *   - Loopback bind only, Host must be loopback, non-allowlisted Origin -> 403.
  *   - X-Action-Token compared in constant time. Body limited to 16 KB.
  *   - Every network request the browser makes (top-level, redirects, iframes,
- *     XHR, subresources) goes through a route handler that aborts any host not
- *     on the allowlist. Only http(s) URLs can be opened.
- *   - The browser context is fresh (no user cookies/logins), downloads are
- *     refused, and JS dialogs are auto-dismissed.
+ *     XHR, subresources) goes through an allowlist check; non-allowlisted
+ *     hosts are aborted. Only http(s) URLs can be opened.
+ *   - Launch mode: fresh context, downloads refused, JS dialogs auto-dismissed.
+ *   - CDP mode: dedicated profile only (Chrome 136+ requirement), allowlist
+ *     routes are page-scoped to bridge-managed tabs, URL host checked after
+ *     every navigation/action, dialogs dismissed, downloads cancelled. Service
+ *     workers in the profile are not blocked, so the dedicated profile must
+ *     not hold sensitive unrelated logins.
  *   - Hard denylist is enforced here (not in the browser UI): no typing into
  *     password/payment fields, no submitting password/payment forms, no
  *     clicking payments/purchases, account deletion/destructive actions, or
@@ -39,7 +57,7 @@
  */
 
 import http from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,8 +80,9 @@ const MAX_INTERACTIVE = 80;
 const MAX_HEADINGS = 12;
 const MAX_TYPE_CHARS = 500;
 const MAX_URL_CHARS = 2048;
-const NAV_TIMEOUT_MS = 20000;
-const ACTION_TIMEOUT_MS = 10000;
+const NAV_TIMEOUT_MS = 60000;
+const APPROVAL_TIMEOUT_MS = 20000;
+const ACTION_TIMEOUT_MS = 60000;
 const SCREENSHOT_QUALITY = 65;
 const DEFAULT_PORT = 8766;
 const DEFAULT_ALLOWLIST = [
@@ -125,27 +144,96 @@ const RAW_PORT = Number(setting('WEB_BRIDGE_PORT', String(DEFAULT_PORT)));
 const PORT = Number.isInteger(RAW_PORT) && RAW_PORT > 0 && RAW_PORT < 65536 ? RAW_PORT : DEFAULT_PORT;
 const HEADLESS = setting('WEB_BRIDGE_HEADLESS', 'true').toLowerCase() !== 'false';
 const PREFERRED_BROWSER = setting('WEB_BRIDGE_BROWSER').toLowerCase();
+const CDP_MODE = ['1', 'true', 'yes', 'on'].includes(setting('WEB_BRIDGE_CDP').toLowerCase());
+const CDP_ENDPOINT_RAW = setting('WEB_BRIDGE_CDP_ENDPOINT', 'http://127.0.0.1:9222');
+const CDP_ENDPOINT = loopbackHttpOrigin(CDP_ENDPOINT_RAW);
+const CDP_LAUNCH_HINT = 'bridge\\launch_cdp.cmd';
+
+/** Loopback-only http(s) origin for the CDP endpoint; '' when invalid. */
+function loopbackHttpOrigin(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    const host = u.hostname.toLowerCase();
+    if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(host)) return '';
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
 
 function parseAllowlist(raw) {
   const source = raw === undefined ? DEFAULT_ALLOWLIST.join(',') : raw;
   const out = [];
   for (const item of String(source).split(',')) {
-    let d = item.trim().toLowerCase();
+    const d = normalizeHost(item);
     if (!d) continue;
-    d = d.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split('/')[0];
-    d = d.replace(/^\*\./, '').replace(/^\./, '').replace(/:\d+$/, '');
-    if (!d || /\s/.test(d)) continue;
     if (!out.includes(d)) out.push(d);
   }
   return out;
 }
 
-const ALLOWLIST = parseAllowlist(rawSetting('WEB_BRIDGE_ALLOWLIST'));
+function normalizeHost(raw) {
+  if (typeof raw !== 'string' || /\s/.test(raw) || !raw.trim()) return '';
+  try {
+    const value = raw.trim().replace(/^\*\./, '').replace(/^\./, '');
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`);
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) return '';
+    return u.hostname.toLowerCase().replace(/\.+$/, '');
+  } catch { return ''; }
+}
+
+const BASE_ALLOWLIST = parseAllowlist(rawSetting('WEB_BRIDGE_ALLOWLIST'));
+const ALLOWLIST_FILE = path.join(__dirname, 'allowlist.local.json');
+let extraAllowlist = [];
+try {
+  const saved = JSON.parse(fs.readFileSync(ALLOWLIST_FILE, 'utf8'));
+  if (Array.isArray(saved)) extraAllowlist = parseAllowlist(saved.filter((x) => typeof x === 'string').join(','));
+} catch { /* no saved user approvals */ }
+const sessionAllowed = new Set();
+const sessionDenied = new Set();
+const pendingHosts = new Map();
+const pendingIds = new Map();
+function effectiveAllowlist() { return [...new Set([...BASE_ALLOWLIST, ...extraAllowlist, ...sessionAllowed])]; }
+function saveExtra(host, add) {
+  const next = add ? [...new Set([...extraAllowlist, host])] : extraAllowlist.filter((h) => h !== host);
+  fs.writeFileSync(ALLOWLIST_FILE, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  extraAllowlist = next;
+  if (add) sessionDenied.delete(host);
+  else sessionAllowed.delete(host);
+  return extraAllowlist;
+}
 
 function hostAllowed(hostname) {
-  const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  const host = normalizeHost(hostname);
   if (!host) return false;
-  return ALLOWLIST.some((d) => host === d || host.endsWith('.' + d));
+  return effectiveAllowlist().some((d) => host === d || host.endsWith('.' + d));
+}
+
+function ensureHostAllowed(hostname, kind = 'request') {
+  const host = normalizeHost(hostname);
+  if (!host) return Promise.resolve('denied');
+  if (hostAllowed(host)) return Promise.resolve('allowed');
+  if (sessionDenied.has(host)) return Promise.resolve('denied');
+  let pending = pendingHosts.get(host);
+  if (pending) { pending.count++; return pending.promise; }
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  const deadline = new AbortController();
+  pending = { id: randomUUID(), host, kind, count: 1, expiresAt: Date.now() + APPROVAL_TIMEOUT_MS, promise, resolve, deadline };
+  const finish = (decision) => {
+    if (!pendingIds.has(pending.id)) return;
+    clearTimeout(pending.timer);
+    pendingHosts.delete(host);
+    pendingIds.delete(pending.id);
+    resolve(decision);
+  };
+  pending.finish = finish;
+  deadline.signal.addEventListener('abort', () => finish('timeout'), { once: true });
+  pending.timer = setTimeout(() => deadline.abort('approval timeout'), APPROVAL_TIMEOUT_MS);
+  pendingHosts.set(host, pending);
+  pendingIds.set(pending.id, pending);
+  return promise;
 }
 
 /* ------------------------------------------------------------------ */
@@ -215,8 +303,23 @@ let browser = null;
 let context = null;
 let page = null;
 let browserLabel = '';
+let cdpAttached = false;
 let queue = Promise.resolve();
 let lastBlockedHost = '';
+let lastApprovalTimedOut = false;
+/** Pages this bridge created/adopted in CDP mode (the user's own tabs are left alone). */
+const managedPages = new Set();
+let pendingManagedPage = false;
+
+function resetSession() {
+  browser = null;
+  context = null;
+  page = null;
+  browserLabel = '';
+  cdpAttached = false;
+  managedPages.clear();
+  pendingManagedPage = false;
+}
 
 function runExclusive(task) {
   const run = queue.then(task, task);
@@ -262,6 +365,99 @@ async function launchBrowser() {
   );
 }
 
+/** Allowlist route handler shared by launch mode (context) and CDP mode (page). */
+async function guardRoute(route) {
+  const req = route.request();
+  let u;
+  try {
+    u = new URL(req.url());
+  } catch {
+    route.abort().catch(() => {});
+    return;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    route.continue().catch(() => {});
+    return;
+  }
+  const decision = await ensureHostAllowed(u.hostname, req.isNavigationRequest() ? 'navigation' : req.resourceType());
+  if (decision === 'allowed') {
+    await route.continue().catch(() => {});
+    return;
+  }
+  lastBlockedHost = u.hostname;
+  lastApprovalTimedOut = decision === 'timeout';
+  await route.abort('blockedbyclient').catch(() => {});
+}
+
+async function guardWebSocket(ws) {
+  let host = '';
+  try {
+    host = new URL(ws.url()).hostname;
+  } catch {
+    /* ignore */
+  }
+  if (host && (await ensureHostAllowed(host, 'websocket')) === 'allowed') ws.connectToServer();
+  else ws.close().catch(() => {});
+}
+
+/* ---------- CDP attach (WEB_BRIDGE_CDP=true) ---------- */
+
+/** Quick probe: is Chrome listening on the CDP endpoint right now? */
+async function cdpReachable() {
+  if (!CDP_ENDPOINT) return false;
+  try {
+    const res = await fetch(`${CDP_ENDPOINT}/json/version`, { signal: AbortSignal.timeout(800) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function cdpWebSocketUrl() {
+  if (!CDP_ENDPOINT) {
+    throw new Error(
+      `WEB_BRIDGE_CDP_ENDPOINT must be a loopback http URL (got "${CDP_ENDPOINT_RAW}").`,
+    );
+  }
+  let res;
+  try {
+    res = await fetch(`${CDP_ENDPOINT}/json/version`, { signal: AbortSignal.timeout(4000) });
+  } catch {
+    throw new Error(
+      `Chrome isn't listening for remote debugging at ${CDP_ENDPOINT}. Start it with "${CDP_LAUNCH_HINT}" (dedicated profile) and try again.`,
+    );
+  }
+  if (!res.ok) {
+    throw new Error(`Chrome's debugging endpoint returned HTTP ${res.status} at ${CDP_ENDPOINT}.`);
+  }
+  const data = await res.json().catch(() => null);
+  if (!data || typeof data.webSocketDebuggerUrl !== 'string' || !data.webSocketDebuggerUrl) {
+    throw new Error(`Chrome's debugging endpoint at ${CDP_ENDPOINT} did not return a webSocketDebuggerUrl.`);
+  }
+  return data.webSocketDebuggerUrl;
+}
+
+async function attachOverCdp() {
+  const wsUrl = await cdpWebSocketUrl();
+  const b = await chromium.connectOverCDP(wsUrl, { noDefaults: true, timeout: 10000 });
+  // The default context is the dedicated Chrome profile (with whatever logins
+  // the user made there). noDefaults keeps Playwright from overriding its
+  // download/font/color settings.
+  const ctx = b.contexts()[0];
+  if (!ctx) {
+    await b.close().catch(() => {});
+    throw new Error('Connected to Chrome over CDP, but it exposed no default browser context.');
+  }
+  let label = 'chrome (cdp)';
+  try {
+    const ver = typeof b.version === 'function' ? b.version() : '';
+    if (ver) label = `chrome ${String(ver).split('.')[0]} (cdp)`;
+  } catch {
+    /* version is cosmetic */
+  }
+  return { browser: b, context: ctx, label };
+}
+
 function wirePage(p) {
   p.setDefaultTimeout(ACTION_TIMEOUT_MS);
   p.setDefaultNavigationTimeout(NAV_TIMEOUT_MS);
@@ -276,55 +472,116 @@ function wirePage(p) {
   p.on('crash', () => log('page crashed'));
 }
 
+/** Wires a page created/adopted in CDP mode: page-scoped guards + auto-dismiss. */
+function adoptCdpPage(p) {
+  if (managedPages.has(p)) return p;
+  managedPages.add(p);
+  wirePage(p);
+  // Page-scoped guards: the user's other tabs in this Chrome profile keep working.
+  try {
+    p.route('**/*', guardRoute).catch((err) => log(`page route guard skipped: ${firstLine(err)}`));
+  } catch (err) {
+    log(`page route guard skipped: ${firstLine(err)}`);
+  }
+  if (typeof p.routeWebSocket === 'function') {
+    try {
+      p.routeWebSocket('**/*', guardWebSocket).catch(() => {});
+    } catch {
+      /* best effort — host checks still run after every navigation/action */
+    }
+  }
+  p.on('close', () => {
+    managedPages.delete(p);
+    if (page === p) page = null;
+  });
+  return p;
+}
+
+/** Adopts popups opened by a bridge-managed page (e.g. target=_blank links). */
+async function syncPopupPages() {
+  if (!CDP_MODE || !context) return;
+  for (const p of context.pages()) {
+    if (managedPages.has(p) || p.isClosed()) continue;
+    try {
+      const opener = await p.opener();
+      if (opener && managedPages.has(opener)) {
+        adoptCdpPage(p);
+        page = p;
+        log('switched to bridge-opened tab');
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 async function ensurePage() {
   if (page && !page.isClosed()) return page;
+
+  if (CDP_MODE) {
+    if (!browser || !browser.isConnected()) {
+      const attached = await attachOverCdp();
+      browser = attached.browser;
+      context = attached.context;
+      browserLabel = attached.label;
+      cdpAttached = true;
+      log(`attached over CDP to ${CDP_ENDPOINT} (${browserLabel})`);
+      const b = browser;
+      b.on('disconnected', () => {
+        if (browser !== b) return;
+        log('disconnected from Chrome over CDP');
+        resetSession();
+      });
+      // Follow only tabs this bridge opens (newPage under our flag, or popups
+      // opened by a page we manage). The user's own new tabs are left alone.
+      context.on('page', (p) => {
+        if (pendingManagedPage) {
+          adoptCdpPage(p);
+          page = p;
+          return;
+        }
+        void p
+          .opener()
+          .then((opener) => {
+            if (opener && managedPages.has(opener)) {
+              adoptCdpPage(p);
+              page = p;
+              log('switched to bridge-opened tab');
+            }
+          })
+          .catch(() => {});
+      });
+    }
+    pendingManagedPage = true;
+    try {
+      const p = await context.newPage();
+      adoptCdpPage(p);
+      page = p;
+      return p;
+    } finally {
+      pendingManagedPage = false;
+    }
+  }
+
   if (!browser || !browser.isConnected()) {
     const launched = await launchBrowser();
     browser = launched.browser;
     browserLabel = launched.label;
     log(`browser launched (${browserLabel}, headless=${HEADLESS})`);
-    browser.on('disconnected', () => {
-      browser = null;
-      context = null;
-      page = null;
+    const b = browser;
+    b.on('disconnected', () => {
+      if (browser !== b) return;
+      resetSession();
     });
-    context = await browser.newContext({
+    context = await b.newContext({
       viewport: { width: 1280, height: 800 },
       acceptDownloads: false,
       serviceWorkers: 'block',
       locale: 'en-US',
     });
-    await context.route('**/*', (route) => {
-      const req = route.request();
-      let u;
-      try {
-        u = new URL(req.url());
-      } catch {
-        route.abort().catch(() => {});
-        return;
-      }
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-        route.continue().catch(() => {});
-        return;
-      }
-      if (hostAllowed(u.hostname)) {
-        route.continue().catch(() => {});
-        return;
-      }
-      lastBlockedHost = u.hostname;
-      route.abort('blockedbyclient').catch(() => {});
-    });
+    await context.route('**/*', guardRoute);
     if (typeof context.routeWebSocket === 'function') {
-      await context.routeWebSocket('**/*', (ws) => {
-        let host = '';
-        try {
-          host = new URL(ws.url()).hostname;
-        } catch {
-          /* ignore */
-        }
-        if (host && hostAllowed(host)) ws.connectToServer();
-        else ws.close().catch(() => {});
-      });
+      await context.routeWebSocket('**/*', guardWebSocket);
     }
     context.on('page', (p) => {
       if (p === page) return;
@@ -341,14 +598,35 @@ async function ensurePage() {
 
 async function closeBrowser() {
   const b = browser;
-  browser = null;
-  context = null;
-  page = null;
-  browserLabel = '';
-  if (b) await b.close().catch(() => {});
+  const wasCdp = cdpAttached;
+  resetSession();
+  if (!b) return;
+  try {
+    // For a CDP connection, close() clears Playwright-created contexts and
+    // disconnects; the user's Chrome (and its dedicated profile) stays open.
+    await b.close();
+  } catch {
+    /* already gone */
+  }
+  if (wasCdp) log('detached from Chrome (browser left running)');
 }
 
-async function settle(p) {
+async function settle(p, opts = {}) {
+  if (opts.cdpHistory) {
+    // Over CDP, history traversals (goBack) don't deliver Playwright lifecycle
+    // events to the client, so poll the page's own readyState instead.
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      try {
+        if ((await p.evaluate(() => document.readyState)) === 'complete') break;
+      } catch {
+        /* mid-navigation */
+      }
+      await p.waitForTimeout(120).catch(() => {});
+    }
+    await p.waitForTimeout(200).catch(() => {});
+    return;
+  }
   await p.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
   await p.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
   await p.waitForTimeout(200).catch(() => {});
@@ -594,8 +872,8 @@ function snapshotInPage(args) {
   };
 }
 
-async function collectBundle(p) {
-  await settle(p);
+async function collectBundle(p, opts = {}) {
+  await settle(p, opts);
   let data;
   try {
     data = await p.evaluate(snapshotInPage, {
@@ -649,12 +927,6 @@ function validateUrl(raw) {
   }
   if (u.username || u.password) return { error: 'URLs with embedded credentials are not allowed.' };
   const host = u.hostname.toLowerCase();
-  if (!hostAllowed(host)) {
-    return {
-      error: `Domain not on the web allowlist: ${host}. Allowed: ${ALLOWLIST.join(', ') || '(none)'}`,
-      code: 'DOMAIN_NOT_ALLOWED',
-    };
-  }
   return { url: u.toString(), host };
 }
 
@@ -752,19 +1024,29 @@ async function handleBrowse(req, res) {
   if (!body) return;
   const result = await runExclusive(async () => {
     lastBlockedHost = '';
+    lastApprovalTimedOut = false;
     let targetUrl = null;
     if (body.url !== undefined) {
       const checked = validateUrl(body.url);
       if (checked.error) {
         return { status: 403, payload: { ok: false, error: checked.error, code: checked.code || 'BAD_URL' } };
       }
+      const decision = await ensureHostAllowed(checked.host, 'navigation');
+      if (decision !== 'allowed') return { status: 403, payload: { ok: false, code: decision === 'timeout' ? 'APPROVAL_TIMEOUT' : 'DOMAIN_NOT_ALLOWED', error: decision === 'timeout' ? `Approval timed out for ${checked.host}.` : `Access to ${checked.host} was denied.` } };
       targetUrl = checked.url;
     }
     let p;
     try {
       p = await ensurePage();
     } catch (err) {
-      return { status: 503, payload: { ok: false, error: firstLine(err), code: 'BROWSER_UNAVAILABLE' } };
+      return {
+        status: 503,
+        payload: {
+          ok: false,
+          error: firstLine(err),
+          code: CDP_MODE ? 'CDP_UNAVAILABLE' : 'BROWSER_UNAVAILABLE',
+        },
+      };
     }
     if (targetUrl) {
       try {
@@ -775,8 +1057,8 @@ async function handleBrowse(req, res) {
             status: 403,
             payload: {
               ok: false,
-              code: 'DOMAIN_NOT_ALLOWED',
-              error: `Navigation was blocked: ${lastBlockedHost} is not on the web allowlist.`,
+              code: lastApprovalTimedOut ? 'APPROVAL_TIMEOUT' : 'DOMAIN_NOT_ALLOWED',
+              error: lastApprovalTimedOut ? `Approval timed out for ${lastBlockedHost}.` : `Navigation was blocked: ${lastBlockedHost}.`,
             },
           };
         }
@@ -788,7 +1070,7 @@ async function handleBrowse(req, res) {
       } catch {
         /* ignore */
       }
-      if (!hostAllowed(finalHost)) {
+      if ((await ensureHostAllowed(finalHost, 'navigation')) !== 'allowed') {
         return {
           status: 403,
           payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: `Page landed on a non-allowlisted domain: ${finalHost}` },
@@ -835,27 +1117,46 @@ async function handleAct(req, res) {
 
   const result = await runExclusive(async () => {
     lastBlockedHost = '';
+    lastApprovalTimedOut = false;
     if (!page || page.isClosed()) {
       return { status: 409, payload: { ok: false, error: 'No page is open yet. Browse a URL first.' } };
     }
     const p = page;
+    if (op !== 'back' && typeof body.expectedUrl === 'string' && p.url() !== body.expectedUrl) {
+      return { status: 409, payload: { ok: false, error: 'The page changed since the last snapshot. Read the current page and request approval again if needed.' } };
+    }
     const blocked = (reason) => ({
       status: 403,
       payload: { ok: false, code: 'BLOCKED', error: reason },
     });
 
     if (op === 'back') {
+      const beforeUrl = p.url();
       let went = null;
       try {
-        went = await p.goBack({ waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+        // In CDP mode a history traversal resolves at "commit" and then never
+        // emits Playwright lifecycle events; settle() polls readyState instead.
+        went = await p.goBack(
+          CDP_MODE
+            ? { waitUntil: 'commit', timeout: NAV_TIMEOUT_MS }
+            : { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS },
+        );
       } catch (err) {
-        return { status: 502, payload: { ok: false, error: `Could not go back: ${firstLine(err)}` } };
+        return { status: 502, payload: { ok: false, code: lastApprovalTimedOut ? 'APPROVAL_TIMEOUT' : undefined, error: lastApprovalTimedOut ? `Approval timed out for ${lastBlockedHost}.` : `Could not go back: ${firstLine(err)}` } };
       }
-      if (!hostAllowed(new URL(p.url()).hostname)) {
+      const afterUrl = p.url();
+      const moved = !!went || afterUrl !== beforeUrl;
+      let finalHost = '';
+      try {
+        finalHost = new URL(afterUrl).hostname;
+      } catch {
+        /* ignore */
+      }
+      if ((await ensureHostAllowed(finalHost, 'navigation')) !== 'allowed') {
         return { status: 403, payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: 'Back landed off the allowlist.' } };
       }
-      const bundle = await collectBundle(p);
-      return { status: 200, payload: { ok: true, action: 'back', summary: went ? 'went back' : 'no previous page', ...bundle } };
+      const bundle = await collectBundle(p, { cdpHistory: CDP_MODE });
+      return { status: 200, payload: { ok: true, action: 'back', summary: moved ? 'went back' : 'no previous page', ...bundle } };
     }
 
     const loc = p.locator(`[data-ultron-ref="${ref}"]`).first();
@@ -904,8 +1205,9 @@ async function handleAct(req, res) {
       try {
         await loc.click({ timeout: ACTION_TIMEOUT_MS });
       } catch (err) {
-        return { status: 422, payload: { ok: false, error: `Could not click ${ref}: ${firstLine(err)}` } };
+        return { status: 422, payload: { ok: false, code: lastApprovalTimedOut ? 'APPROVAL_TIMEOUT' : undefined, error: lastApprovalTimedOut ? `Approval timed out for ${lastBlockedHost}.` : `Could not click ${ref}: ${firstLine(err)}` } };
       }
+      await syncPopupPages();
       const active = page && !page.isClosed() ? page : p;
       const finalUrl = active.url();
       if (finalUrl && finalUrl !== 'about:blank' && !hostAllowed(new URL(finalUrl).hostname)) {
@@ -1038,6 +1340,7 @@ async function handleAct(req, res) {
       }
     }
     await p.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+    await syncPopupPages();
     const active = page && !page.isClosed() ? page : p;
     const finalUrl = active.url();
     if (finalUrl && finalUrl !== 'about:blank' && !hostAllowed(new URL(finalUrl).hostname)) {
@@ -1067,17 +1370,27 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === 'GET' && pathname === '/health') {
+    const attached = cdpAttached && !!browser && browser.isConnected();
+    const available = attached || (CDP_MODE ? await cdpReachable() : false);
     sendJson(res, 200, {
       ok: true,
       service: 'ultron-web-bridge',
-      allowlist: ALLOWLIST,
+      allowlist: effectiveAllowlist(),
+      baseAllowlist: BASE_ALLOWLIST,
       browser: browserLabel || 'not launched',
       tokenConfigured: !!TOKEN,
+      cdp: {
+        enabled: CDP_MODE,
+        endpoint: CDP_ENDPOINT || CDP_ENDPOINT_RAW,
+        attached,
+        available,
+      },
     });
     return;
   }
 
-  if (req.method === 'POST' && ['/browse', '/act', '/close'].includes(pathname)) {
+  if ((req.method === 'GET' && ['/pending', '/managed', '/allowlist'].includes(pathname)) ||
+      (req.method === 'POST' && ['/browse', '/act', '/close', '/decide', '/allowlist'].includes(pathname))) {
     if (!TOKEN) {
       sendJson(res, 503, {
         ok: false,
@@ -1087,6 +1400,48 @@ async function handleRequest(req, res) {
     }
     if (!tokenOk(req.headers['x-action-token'])) {
       sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      return;
+    }
+    if (pathname === '/pending') {
+      sendJson(res, 200, { ok: true, pending: [...pendingIds.values()].map(({ id, host, kind, count, expiresAt }) => ({ id, host, kind, count, expiresAt })) });
+      return;
+    }
+    if (pathname === '/managed') {
+      sendJson(res, 200, { ok: true, pages: [...managedPages].filter((p) => !p.isClosed()).map((p) => { try { const u = new URL(p.url()); return { host: u.hostname }; } catch { return { host: '' }; } }) });
+      return;
+    }
+    if (pathname === '/allowlist' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, base: BASE_ALLOWLIST, extra: extraAllowlist, session: [...sessionAllowed] });
+      return;
+    }
+    if (pathname === '/allowlist') {
+      const body = await readJson(req, res);
+      if (!body) return;
+      const host = normalizeHost(body.host);
+      if (!host || !['add', 'remove'].includes(body.op)) { sendJson(res, 400, { ok: false, error: 'Invalid host or operation.' }); return; }
+      try {
+        saveExtra(host, body.op === 'add');
+        if (body.op === 'add' && pendingHosts.has(host)) pendingHosts.get(host).finish('allowed');
+        sendJson(res, 200, { ok: true, extra: extraAllowlist });
+      } catch { sendJson(res, 500, { ok: false, error: 'Could not save allowlist.' }); }
+      return;
+    }
+    if (pathname === '/decide') {
+      const body = await readJson(req, res);
+      if (!body) return;
+      const pending = pendingIds.get(body.id);
+      if (!pending || Date.now() >= pending.expiresAt) {
+        if (pending) pending.finish('timeout');
+        sendJson(res, 409, { ok: false, code: 'EXPIRED', error: 'Approval expired or already decided.' }); return;
+      }
+      if (!['allow', 'always', 'deny'].includes(body.decision)) { sendJson(res, 400, { ok: false, error: 'Invalid decision.' }); return; }
+      try {
+        if (body.decision === 'always') saveExtra(pending.host, true);
+        else if (body.decision === 'allow') sessionAllowed.add(pending.host);
+        else sessionDenied.add(pending.host);
+        pending.finish(body.decision === 'deny' ? 'denied' : 'allowed');
+        sendJson(res, 200, { ok: true, extra: extraAllowlist });
+      } catch { sendJson(res, 500, { ok: false, error: 'Could not save allowlist.' }); }
       return;
     }
     if (pathname === '/browse') {
@@ -1100,7 +1455,7 @@ async function handleRequest(req, res) {
     const body = await readJson(req, res);
     if (!body) return;
     await runExclusive(closeBrowser);
-    log('browser closed');
+    if (!CDP_MODE) log('browser closed');
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -1123,6 +1478,7 @@ let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  for (const pending of pendingIds.values()) pending.finish('denied');
   log('stopping');
   await closeBrowser();
   server.close(() => process.exit(0));
@@ -1139,14 +1495,22 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  const allow = ALLOWLIST.length ? ALLOWLIST.join(', ') : '(empty — all browsing will be refused)';
+  const allow = effectiveAllowlist().join(', ') || '(empty — domains require approval)';
+  const modeLine = CDP_MODE
+    ? `  cdp       : attach ${CDP_ENDPOINT || `(invalid endpoint "${CDP_ENDPOINT_RAW}")`} — start Chrome with "${CDP_LAUNCH_HINT}" (dedicated profile)`
+    : `  browser   : ${PREFERRED_BROWSER || 'chromium -> chrome -> msedge fallback'}, headless=${HEADLESS}`;
+  if (CDP_MODE && !CDP_ENDPOINT) {
+    process.stderr.write(
+      `[web-bridge] WEB_BRIDGE_CDP_ENDPOINT must be a loopback http URL (got "${CDP_ENDPOINT_RAW}"); CDP attach will fail.\n`,
+    );
+  }
   process.stdout.write(
     [
       'Ultron Web Bridge',
       `  listening : http://127.0.0.1:${PORT} (loopback only)`,
       `  token     : ${TOKEN ? 'loaded' : 'MISSING — set VITE_ACTION_BRIDGE_TOKEN (or VITE_WEB_BRIDGE_TOKEN) in .env.local'}`,
       `  allowlist : ${allow}`,
-      `  browser   : ${PREFERRED_BROWSER || 'chromium -> chrome -> msedge fallback'}, headless=${HEADLESS}`,
+      modeLine,
       '',
     ].join('\n'),
   );

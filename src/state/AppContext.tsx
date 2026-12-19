@@ -67,9 +67,6 @@ function uid(): string {
   return `id_${Date.now().toString(36)}_${idCounter}`;
 }
 
-/** Max browsing tool executions per user turn (hard cap). */
-const MAX_TOOL_STEPS = 8;
-
 function clipText(s: string, max: number): string {
   const t = s.replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
@@ -117,7 +114,7 @@ function loadMemory(): string[] {
 function loadPersona(): PersonaId {
   try {
     const raw = localStorage.getItem(PERSONA_KEY);
-    if (raw === 'dani' || raw === 'mero') return raw;
+    if (raw === 'dani' || raw === 'mero' || raw === 'tester') return raw;
   } catch {
     /* ignore */
   }
@@ -517,6 +514,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       void (async () => {
         let currentPage: PageBundle | null = null;
+        const approvedSites = new Set<string>();
+        let webApprovalDenied = false;
 
         const setCard = (cardId: string, patch: Partial<ChatItem>) => {
           setMessages((prev) => prev.map((m) => (m.id === cardId ? { ...m, ...patch } : m)));
@@ -699,6 +698,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           const page = currentPage;
           const host = hostOf(page.url);
+          const site = new URL(page.url).origin;
           const ref = typeof args.ref === 'string' ? args.ref.trim() : '';
           const line = /^e\d{1,4}$/.test(ref) ? snapshotTarget(page.snapshot, ref) : null;
           if (!line) {
@@ -753,6 +753,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }
           }
 
+          if (webApprovalDenied) {
+            return {
+              result: { ok: false, denied: true, error: 'The user denied web actions for this task. Stop and ask what they want instead.' },
+              isError: true,
+              images: [],
+            };
+          }
+
           let question: string;
           if (op === 'click') {
             question = `I'd like to click ${target} on ${host}. Is that okay?`;
@@ -762,25 +770,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
           } else {
             question = `I'd like to submit the form containing ${target} on ${host}. Is that okay?`;
           }
+          question += ` Approval also allows further clicks, typing and form submissions on ${site} for this task only (up to ${settingsNow.webStepLimit} browsing actions). You can stop the task; existing safety blocks still apply.`;
 
           const cardId = uid();
+          const alreadyApproved = approvedSites.has(site);
           setMessages((prev) => [
             ...prev,
             {
               id: cardId,
               role: 'assistant',
-              content: question,
+              content: alreadyApproved ? `Task approved — preparing ${op} on ${host}…` : question,
               approval: {
                 app: target,
-                status: 'pending',
+                status: alreadyApproved ? 'approved' : 'pending',
                 web: { op, ref, text: op === 'type' ? text : undefined, target, host },
               },
             },
           ]);
-          logEvent(`Browsing approval requested: ${op} ${ref} on ${host}`);
+          if (!alreadyApproved) logEvent(`Browsing task approval requested: ${op} ${ref} on ${site}`);
           setStatus('thinking');
 
-          const decision = await waitForWebApproval(cardId, ac.signal);
+          const decision = alreadyApproved ? 'approved' : await waitForWebApproval(cardId, ac.signal);
           if (decision === 'aborted') {
             setMessages((prev) =>
               prev.map((m) =>
@@ -797,6 +807,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             return null;
           }
           if (decision === 'denied') {
+            webApprovalDenied = true;
             setMessages((prev) =>
               prev.map((m) => (m.id === cardId ? { ...m, content: `${question} Denied.` } : m)),
             );
@@ -813,12 +824,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
             };
           }
 
+          approvedSites.add(site);
+
           const gerund = op === 'click' ? 'clicking' : op === 'type' ? 'typing' : 'submitting';
           setCard(cardId, { content: `Approved — ${gerund}…`, error: false });
           logEvent(`Browsing ${op} approved (${host})`);
           let res: WebResult<WebActionBundle>;
           try {
-            res = await webAction({ op, ref, text: op === 'type' ? text : undefined }, ac.signal);
+            res = await webAction({ op, ref, text: op === 'type' ? text : undefined, expectedUrl: page.url }, ac.signal);
           } catch (err) {
             if (isAbortError(err)) {
               setCard(cardId, {
@@ -960,7 +973,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             const imageParts: MessagePart[] = [];
             let hitLimit = false;
             for (const call of result.toolCalls) {
-              if (executed >= MAX_TOOL_STEPS) {
+              if (executed >= settingsNow.webStepLimit) {
                 hitLimit = true;
                 break;
               }
@@ -977,12 +990,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
               imageParts.push(...outcome.images);
             }
             if (hitLimit) {
-              const note = `I stopped after ${MAX_TOOL_STEPS} browsing steps (the limit) before finishing. Ask me to continue if you want me to keep going.`;
+              const note = `I stopped after ${settingsNow.webStepLimit} browsing steps (the limit) before finishing. Ask me to continue if you want me to keep going.`;
               setMessages((prev) => [
                 ...prev,
                 { id: uid(), role: 'assistant', content: note },
               ]);
-              logEvent(`Browsing stopped: step limit (${MAX_TOOL_STEPS}) reached`);
+              logEvent(`Browsing stopped: step limit (${settingsNow.webStepLimit}) reached`);
               finalText = note;
               break;
             }

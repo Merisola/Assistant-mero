@@ -49,7 +49,7 @@ export function ChatLog() {
             {m.approval && m.approval.status === 'pending' ? (
               <div className="b">
                 <button type="button" className="pri" onClick={() => approve(m.id, true)}>
-                  Approve
+                  {m.approval.web ? 'Approve task on this site' : 'Approve'}
                 </button>
                 <button type="button" onClick={() => approve(m.id, false)}>
                   Deny

@@ -6,6 +6,7 @@ import { SettingsPage } from './components/SettingsPage';
 import { Sidebar } from './components/Sidebar';
 import { TalkPage } from './components/TalkPage';
 import { TopBar } from './components/TopBar';
+import { WebDomainPrompts } from './components/WebDomains';
 import { AppProvider, useUltron } from './state/AppContext';
 
 function Shell() {
@@ -17,6 +18,7 @@ function Shell() {
         <Particles />
       </div>
       <div className="app">
+        <WebDomainPrompts />
         <TopBar />
         <div className="body">
           <Sidebar />

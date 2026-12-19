@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { providerFor } from '../ai/client';
 import { keyFor, modelFor } from '../config/presets';
 import { bridgeHealth } from '../features/actions';
-import { webBridgeHealth } from '../features/browse';
+import { webBridgeHealth, WEB_CDP_HINT } from '../features/browse';
 import { useUltron } from '../state/AppContext';
 
 export function RightRail() {
@@ -22,7 +22,12 @@ export function RightRail() {
   const [webBridge, setWebBridge] = useState<{
     state: 'checking' | 'online' | 'offline';
     allowlist: string[];
-  }>({ state: 'checking', allowlist: [] });
+    cdp: { enabled: boolean; attached: boolean; available: boolean; endpoint: string };
+  }>({
+    state: 'checking',
+    allowlist: [],
+    cdp: { enabled: false, attached: false, available: false, endpoint: '' },
+  });
 
   useEffect(() => {
     let alive = true;
@@ -35,6 +40,7 @@ export function RightRail() {
           setWebBridge({
             state: health.ok ? 'online' : 'offline',
             allowlist: health.allowlist,
+            cdp: health.cdp,
           });
         }
       });
@@ -67,6 +73,31 @@ export function RightRail() {
 
   const provider = providerFor(settings.provider);
   const hasKey = !!keyFor(settings);
+
+  const allowCount = webBridge.allowlist.length;
+  const allowSummary = allowCount
+    ? `${allowCount} domain${allowCount === 1 ? '' : 's'} allowlisted`
+    : 'no domains allowlisted (all browsing refused)';
+  const webBridgeTone =
+    webBridge.state === 'online'
+      ? webBridge.cdp.enabled && !webBridge.cdp.attached && !webBridge.cdp.available
+        ? 'testres bad'
+        : 'testres ok'
+      : webBridge.state === 'offline'
+        ? 'testres bad'
+        : 'muted';
+  const webBridgeText =
+    webBridge.state === 'online'
+      ? webBridge.cdp.enabled
+        ? webBridge.cdp.attached
+          ? `online — CDP attached to Chrome (${allowSummary})`
+          : webBridge.cdp.available
+            ? `online — CDP mode, Chrome is ready (${allowSummary})`
+            : `online, waiting for Chrome — run "${WEB_CDP_HINT}"`
+        : `online — ${allowSummary}`
+      : webBridge.state === 'offline'
+        ? 'offline — run "npm start --prefix bridge/web"'
+        : 'checking…';
 
   return (
     <aside className="right">
@@ -143,24 +174,7 @@ export function RightRail() {
           </span>
         </p>
         <p style={{ marginTop: 6 }}>
-          Web Bridge:{' '}
-          <span
-            className={
-              webBridge.state === 'online'
-                ? 'testres ok'
-                : webBridge.state === 'offline'
-                  ? 'testres bad'
-                  : 'muted'
-            }
-          >
-            {webBridge.state === 'online'
-              ? webBridge.allowlist.length
-                ? `online — ${webBridge.allowlist.length} domain${webBridge.allowlist.length === 1 ? '' : 's'} allowlisted`
-                : 'online — no domains allowlisted (all browsing refused)'
-              : webBridge.state === 'offline'
-                ? 'offline — run "npm start --prefix bridge/web"'
-                : 'checking…'}
-          </span>
+          Web Bridge: <span className={webBridgeTone}>{webBridgeText}</span>
         </p>
       </div>
     </aside>

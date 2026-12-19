@@ -3,7 +3,7 @@ export type FontName = 'sans' | 'serif' | 'round';
 export type BgName = 'glow' | 'aurora' | 'particles' | 'plain';
 export type PerfName = 'lite' | 'full' | 'still';
 export type ProviderId = 'gemini' | 'openai' | 'anthropic';
-export type PersonaId = 'dani' | 'mero';
+export type PersonaId = 'dani' | 'mero' | 'tester';
 export type OrbStatus = 'idle' | 'listening' | 'thinking' | 'speaking';
 export type PageId = 'talk' | 'persona' | 'act' | 'set';
 
@@ -22,6 +22,7 @@ export interface Settings {
   speak: boolean;
   sfx: boolean;
   askApps: boolean;
+  webStepLimit: number;
   autoOff: number;
   /* AI */
   provider: ProviderId;

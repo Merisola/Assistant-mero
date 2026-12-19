@@ -11,6 +11,7 @@ import {
 import { errorMessage } from '../lib/text';
 import { useUltron } from '../state/AppContext';
 import type { BgName, FontName, PerfName, ProviderId } from '../types';
+import { WebDomainSettings } from './WebDomains';
 
 interface TestResult {
   ok: boolean;
@@ -356,6 +357,19 @@ export function SettingsPage() {
         <div className="card">
           <h3>Privacy and access</h3>
           <div className="set">
+            <span>Browsing actions per task</span>
+            <input
+              type="number"
+              aria-label="Browsing actions per task"
+              min={1}
+              max={100}
+              value={settings.webStepLimit}
+              onChange={(e) => {
+                if (e.target.value) updateSettings({ webStepLimit: Math.min(100, Math.max(1, Math.round(Number(e.target.value)))) });
+              }}
+            />
+          </div>
+          <div className="set">
             <span>Ask before opening apps</span>
             <input
               type="checkbox"
@@ -383,14 +397,23 @@ export function SettingsPage() {
             bridge isn&apos;t running, nothing is opened and the card says so honestly.
           </p>
           <p className="muted" style={{ marginTop: 6 }}>
-            Web browsing goes through the local Web Bridge (127.0.0.1:8766), which only loads
-            allowlisted domains. Click, type and form-submit steps pause on an approval card; if the
+            Web browsing goes through the local Web Bridge (127.0.0.1:8766). New domains can request
+            your approval. Approve once per task and site for clicks, typing and form submissions;
+            approval expires when the reply finishes or is stopped. Actions remain visible and can be stopped.
+            If the
             bridge isn&apos;t running, nothing happens and the card says so. Password/payment fields,
             login or payment form submits, payments/purchases, account deletion or destructive
             actions, and executable downloads are hard-blocked even if approved.
           </p>
+          <p className="muted" style={{ marginTop: 6 }}>
+            CDP mode (WEB_BRIDGE_CDP=true) attaches to Google Chrome launched with
+            bridge\launch_cdp.cmd on a dedicated profile, so logins you make there persist for
+            allowlisted sites. Approvals and the hard blocks above still apply, and keep unrelated
+            sensitive logins out of that dedicated profile.
+          </p>
         </div>
 
+        <WebDomainSettings />
         <div className="card">
           <h3>Backup</h3>
           <p className="muted" style={{ marginBottom: 10 }}>

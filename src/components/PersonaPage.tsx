@@ -2,7 +2,7 @@ import { PERSONAS, sampleReply } from '../config/personas';
 import { useUltron } from '../state/AppContext';
 import type { PersonaId } from '../types';
 
-const ORDER: PersonaId[] = ['dani', 'mero'];
+const ORDER: PersonaId[] = ['dani', 'mero', 'tester'];
 
 export function PersonaPage() {
   const { page, settings, updateSettings, persona, setPersona } = useUltron();

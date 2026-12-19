@@ -1,5 +1,20 @@
 # AGENTS.md
 
+## Runtime web-domain approvals
+
+- The Web Bridge prompts for unknown HTTP(S) and WebSocket hosts in managed
+  pages. The UI polls token-protected `/pending` and sends `/decide` independently
+  of the serialized browsing queue. Decisions expire after 20 seconds and fail
+  closed. Session approval lasts until the bridge restarts; permanent approvals
+  are stored by the bridge in gitignored `bridge/web/allowlist.local.json`.
+- Settings edits use token-protected `/allowlist` individual add/remove operations;
+  the bridge is authoritative, and the client serializes mutations with prompt
+  decisions. `.env.local` domains remain a read-only base. Host entries include
+  subdomains and are canonicalized by the bridge (IDN and trailing dots included).
+- `/managed` is token-protected; in CDP mode only bridge-created/adopted tabs are
+  managed. Manually created tabs and CDP service workers need not be intercepted.
+  Approval concerns domains only: the existing server-side action denylist remains.
+
 Instructions for AI coding agents working in this repository.
 
 ## Project
@@ -60,7 +75,9 @@ npm start --prefix bridge/web    # local Web Bridge (127.0.0.1:8766), optional
     `example.com,wikipedia.org,wikimedia.org,developer.mozilla.org,docs.python.org,nodejs.org`;
     explicitly empty → deny all), `WEB_BRIDGE_HEADLESS` (`false` shows the
     browser), `WEB_BRIDGE_BROWSER` (`chromium` | `chrome` | `msedge`; default
-    tries bundled chromium, then Chrome channel, then Edge).
+    tries bundled chromium, then Chrome channel, then Edge), `WEB_BRIDGE_CDP`
+    (`true` → attach over CDP to Chrome started with `bridge/launch_cdp.cmd`),
+    `WEB_BRIDGE_CDP_ENDPOINT` (default `http://127.0.0.1:9222`, loopback only).
 - `VITE_` prefix is required for Vite to expose a variable to the client.
 - Settings can also hold a per-provider API key pasted in the UI (localStorage only).
 - Keys may be edited/exported from Settings; exported settings NEVER include the key.
@@ -119,6 +136,22 @@ npm start --prefix bridge/web    # local Web Bridge (127.0.0.1:8766), optional
     downloads cancelled, dialogs dismissed, service workers blocked. Requests
     serialized via a promise queue. Snapshot refs are `e1…e80` (reassigned on
     every snapshot; sorted by DOM order). Screenshot is JPEG from Playwright.
+  - **CDP mode** (`WEB_BRIDGE_CDP=true`): attaches via
+    `chromium.connectOverCDP(wsUrl, { noDefaults: true })` to the default context
+    of a real Chrome started with `bridge/launch_cdp.cmd` on a dedicated
+    `--user-data-dir` (Chrome 136+ refuses remote debugging on the default
+    profile). Logins persist in that profile. Allowlist routing is page-scoped
+    to bridge-managed tabs (`adoptCdpPage`/`managedPages`, popups via
+    `syncPopupPages`) and the host is checked after every navigation/action; the
+    user's other tabs are untouched. `/health` reports
+    `cdp: {enabled, endpoint, attached, available}` (available probes
+    `/json/version` so the UI knows Chrome is up before the lazy attach);
+    `/close` detaches and leaves Chrome
+    open. History back over CDP resolves at `waitUntil: 'commit'` and emits no
+    Playwright lifecycle events, so `settle(..., { cdpHistory: true })` polls
+    `document.readyState` instead. Service workers are not blocked in this
+    mode — docs say keep sensitive unrelated logins out of the dedicated
+    profile.
   - **Hard denylist is server-side and authoritative** (`guardClick`,
     `guardType`, `guardSubmit` in `server.mjs`): typing into password/payment
     fields, submitting login/password or payment forms, clicking payments/
@@ -145,9 +178,11 @@ npm start --prefix bridge/web    # local Web Bridge (127.0.0.1:8766), optional
     blocked: …`, `Browsing <op> failed: …`, `Browse failed: Web Bridge
     unreachable`); nothing is faked. `buildProviderMessages` skips tool trace
     cards.
-  - Web bridge can't control the user's own browser and only reaches
-    allowlisted domains; tool calling was live-tested with Gemini only
-    (OpenAI/Anthropic adapters implemented/type-checked, untested live).
+  - Web bridge in launch mode can't see the user's own browser; CDP mode
+    attaches to the dedicated-profile Chrome the user starts with
+    `bridge/launch_cdp.cmd` (not the default-profile session). Tool calling was
+    live-tested with Gemini only (OpenAI/Anthropic adapters implemented/
+    type-checked, untested live).
 - **AI reliability** (`src/ai/client.ts` `streamChat`):
   - 429 / 5xx / network failures → retry the primary model once after
     900–1400 ms backoff, then fall back to the provider's secondary model
@@ -216,6 +251,7 @@ src/
                            Particles
 bridge/
   action_bridge.py         Python stdlib-only local Action Bridge (127.0.0.1:8765)
+  launch_cdp.cmd           Starts Chrome with remote debugging on a dedicated profile
   web/                     Node + Playwright Web Bridge (127.0.0.1:8766)
     server.mjs             /health /browse /act /close + allowlist + hard denylist
     package.json           playwright ^1.66.1, npm start

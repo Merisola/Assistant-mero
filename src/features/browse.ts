@@ -10,8 +10,32 @@ const TOKEN = (
 ).trim();
 
 export const WEB_BRIDGE_URL = BASE;
+
+export interface PendingHost { id: string; host: string; kind: string; count: number; expiresAt: number }
+export interface DomainLists { base: string[]; extra: string[]; session: string[] }
+export async function getBridgePrivate<T>(path: string): Promise<WebResult<T>> {
+  if (!TOKEN) return { ok: false, error: 'Web Bridge token is not configured.' };
+  try {
+    const res = await fetch(`${BASE}${path}`, { headers: { 'X-Action-Token': TOKEN }, cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    const data = await res.json();
+    if (!res.ok || !data?.ok) return { ok: false, error: res.status === 401 ? 'Web Bridge token rejected. Reload Ultron after updating the token.' : (data?.error || `Web Bridge returned HTTP ${res.status}`) };
+    return data as WebResult<T>;
+  } catch { return { ok: false, offline: true, error: 'Web Bridge unreachable' }; }
+}
+
+// One queue for Settings edits and decisions: a late response cannot overwrite a newer edit.
+let domainMutation: Promise<unknown> = Promise.resolve();
+function mutateDomains<T>(path: string, body: unknown): Promise<WebResult<T>> {
+  const result = domainMutation.then(() => postBridge<T>(path, body, 5000));
+  domainMutation = result.catch(() => {});
+  return result;
+}
+export const editDomain = (host: string, op: 'add' | 'remove') => mutateDomains<{ extra: string[] }>('/allowlist', { host, op });
+export const decideDomain = (id: string, decision: 'allow' | 'always' | 'deny') => mutateDomains<{ extra: string[] }>('/decide', { id, decision });
 /** Command shown to the user when the local Web Bridge isn't running. */
 export const WEB_START_HINT = 'npm start --prefix bridge/web';
+/** Launcher for Chrome's dedicated remote-debugging profile (CDP mode only). */
+export const WEB_CDP_HINT = 'bridge\\launch_cdp.cmd';
 
 export interface PageBundle {
   url: string;
@@ -28,28 +52,62 @@ export type WebResult<T> =
   | ({ ok: true } & T)
   | { ok: false; error: string; offline?: boolean; code?: string };
 
+export interface WebCdpHealth {
+  /** True when the Web Bridge runs with WEB_BRIDGE_CDP=true. */
+  enabled: boolean;
+  /** Loopback debugging endpoint Chrome should be listening on. */
+  endpoint: string;
+  /** True once the bridge is attached to Chrome over CDP. */
+  attached: boolean;
+  /** True when Chrome is currently listening on the endpoint (even before attach). */
+  available: boolean;
+}
+
 export interface WebHealth {
   ok: boolean;
   allowlist: string[];
+  browser?: string;
+  cdp: WebCdpHealth;
 }
 
-/** True when the local Web Bridge answers /health. Also returns its allowlist. */
+const NO_CDP: WebCdpHealth = { enabled: false, endpoint: '', attached: false, available: false };
+
+/** True when the local Web Bridge answers /health. Also returns its allowlist and mode. */
 export async function webBridgeHealth(timeoutMs = 1500): Promise<WebHealth> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${BASE}/health`, { signal: controller.signal, cache: 'no-store' });
-    if (!res.ok) return { ok: false, allowlist: [] };
+    if (!res.ok) return { ok: false, allowlist: [], cdp: NO_CDP };
     const data = (await res.json().catch(() => null)) as {
       ok?: boolean;
       allowlist?: unknown;
+      browser?: unknown;
+      cdp?: {
+        enabled?: unknown;
+        endpoint?: unknown;
+        attached?: unknown;
+        available?: unknown;
+      } | null;
     } | null;
     const allowlist = Array.isArray(data?.allowlist)
       ? data.allowlist.filter((d): d is string => typeof d === 'string')
       : [];
-    return { ok: data?.ok === true, allowlist };
+    const rawCdp = data?.cdp && typeof data.cdp === 'object' ? data.cdp : null;
+    const cdp: WebCdpHealth = {
+      enabled: rawCdp?.enabled === true,
+      endpoint: typeof rawCdp?.endpoint === 'string' ? rawCdp.endpoint : '',
+      attached: rawCdp?.attached === true,
+      available: rawCdp?.attached === true || rawCdp?.available === true,
+    };
+    return {
+      ok: data?.ok === true,
+      allowlist,
+      browser: typeof data?.browser === 'string' ? data.browser : undefined,
+      cdp,
+    };
   } catch {
-    return { ok: false, allowlist: [] };
+    return { ok: false, allowlist: [], cdp: NO_CDP };
   } finally {
     window.clearTimeout(timer);
   }
@@ -105,13 +163,14 @@ async function postBridge<T>(
 
 /** Navigate to an allowlisted URL (or refresh the current page) and read it. */
 export function browsePage(url?: string, signal?: AbortSignal): Promise<WebResult<PageBundle>> {
-  return postBridge<PageBundle>('/browse', url ? { url } : {}, 35000, signal);
+  return postBridge<PageBundle>('/browse', url ? { url } : {}, 90000, signal);
 }
 
 export interface WebActionRequest {
   op: 'click' | 'type' | 'submit' | 'back';
   ref?: string;
   text?: string;
+  expectedUrl?: string;
 }
 
 export type WebActionBundle = PageBundle & { action?: string; summary?: string };
@@ -121,7 +180,7 @@ export function webAction(
   action: WebActionRequest,
   signal?: AbortSignal,
 ): Promise<WebResult<WebActionBundle>> {
-  return postBridge<WebActionBundle>('/act', action, 30000, signal);
+  return postBridge<WebActionBundle>('/act', action, 90000, signal);
 }
 
 /** Tools exposed to the model while it is in charge of a chat turn. */
@@ -129,13 +188,13 @@ export const BROWSING_TOOLS: ToolDefinition[] = [
   {
     name: 'browse_page',
     description:
-      'Open an http(s) URL in the local Playwright browser and return the page title, an element snapshot with refs (like e3), visible text, and a screenshot. Only allowlisted domains can load. Omit url to re-read the current page after it changes on its own.',
+      'Open an http(s) URL in the local Playwright browser and return the page title, an element snapshot with refs (like e3), visible text, and a screenshot. Unknown domains may require user approval in Ultron. Omit url to read the current page without navigating or refreshing it.',
     parameters: {
       type: 'object',
       properties: {
         url: {
           type: 'string',
-          description: 'Full http(s) URL to open. Omit to refresh the current page.',
+          description: 'Full http(s) URL to open. Omit to read the current page without navigating.',
         },
       },
     },
@@ -143,7 +202,7 @@ export const BROWSING_TOOLS: ToolDefinition[] = [
   {
     name: 'click_element',
     description:
-      "Click an element on the current page using its ref (like 'e3') from the latest snapshot. Pauses for the user's approval. Payments, account deletion/destructive actions, and executable downloads are hard-blocked.",
+      "Click an element on the current page using its ref (like 'e3') from the latest snapshot. Requires approval per task and site. Payments, account deletion/destructive actions, and executable downloads are hard-blocked.",
     parameters: {
       type: 'object',
       properties: {
@@ -159,7 +218,7 @@ export const BROWSING_TOOLS: ToolDefinition[] = [
   {
     name: 'type_text',
     description:
-      "Type plain text into a text field on the current page using its ref (like 'e5') from the latest snapshot. Pauses for the user's approval. Password and payment fields are hard-blocked.",
+      "Type plain text into a text field on the current page using its ref (like 'e5') from the latest snapshot. Requires approval per task and site. Password and payment fields are hard-blocked.",
     parameters: {
       type: 'object',
       properties: {
@@ -176,7 +235,7 @@ export const BROWSING_TOOLS: ToolDefinition[] = [
   {
     name: 'submit_form',
     description:
-      "Submit the form that contains the element with this ref (from the latest snapshot). Pauses for the user's approval. Password/login forms and payment forms are hard-blocked.",
+      "Submit the form that contains the element with this ref (from the latest snapshot). Requires approval per task and site. Password/login forms and payment forms are hard-blocked.",
     parameters: {
       type: 'object',
       properties: {

@@ -132,6 +132,36 @@ cookies from your browser), downloads cancelled and refused, dialogs dismissed,
 service workers blocked, only `http(s)` URLs, no embedded credentials.
 `WEB_BRIDGE_HEADLESS=false` shows the bridge browser for debugging.
 
+### CDP mode — drive a real Chrome window
+
+With `WEB_BRIDGE_CDP=true`, the bridge instead attaches over the Chrome DevTools
+Protocol to a real Google Chrome you start yourself:
+
+```bat
+bridge\launch_cdp.cmd
+```
+
+The launcher opens Chrome with `--remote-debugging-port=9222` and a dedicated
+`--user-data-dir` (`%LOCALAPPDATA%\Ultron\cdp-profile` by default). Chrome 136+
+ignores remote-debugging switches on the default profile, so this is a dedicated
+profile — **not** your currently-open Chrome session. Sign in to the sites you
+allowlist once in that window; the login persists there.
+
+Set `WEB_BRIDGE_CDP=true` in `.env.local` (or the environment) and start the
+bridge as usual. `WEB_BRIDGE_CDP_ENDPOINT` overrides the default
+`http://127.0.0.1:9222` (loopback URLs only). The bridge attaches lazily on the
+first browse; the right rail shows `online — CDP attached to Chrome` once it has.
+
+- Only tabs the bridge opens are driven; your own tabs in that profile are left
+  alone. Allowlist routing is page-scoped to those tabs, and the URL host is
+  checked after every navigation/action.
+- Approval cards and the server-side hard denylist are identical to launch mode.
+- `POST /close` detaches and leaves Chrome running.
+- Service workers are not blocked in CDP mode and a real browser has a bigger
+  blast radius — keep unrelated sensitive logins out of the dedicated profile.
+- If Chrome was already open on that profile without the debug flag, close that
+  window and run `launch_cdp.cmd` again.
+
 ## Honest limitations
 
 - Browser APIs that need real hardware or user interaction (microphone speech
@@ -142,10 +172,13 @@ service workers blocked, only `http(s)` URLs, no embedded credentials.
   above. Only fixed "open <app>" requests open apps through the Action Bridge,
   and only after approval unless you turn approvals off.
 - The browsing agent only reads/screenshots pages and performs guarded
-  click/type/submit/back steps in the isolated bridge browser. It cannot see your
-  own browser tabs, logins, or cookies, and non-allowlisted domains/requests are
-  blocked. Tool calling was verified live with Gemini; the OpenAI and Anthropic
-  tool adapters are implemented and type-checked but untested in this repo.
+  click/type/submit/back steps. In launch mode it runs in an isolated bridge
+  browser and cannot see your own browser tabs, logins, or cookies. In CDP mode
+  it drives a dedicated-profile Chrome you start with `launch_cdp.cmd` (not
+  Chrome's default profile session), and non-allowlisted domains/requests are
+  still blocked. Tool calling was verified live with Gemini; the OpenAI and
+  Anthropic tool adapters are implemented and type-checked but untested in this
+  repo.
 - Popping out / screen share / push-to-talk behave per browser; Chromium-based
   desktop browsers are the target.
 
@@ -169,8 +202,9 @@ service workers blocked, only `http(s)` URLs, no embedded credentials.
   bridge process, never shipped to the browser.
 - The Web Bridge token reuses `VITE_ACTION_BRIDGE_TOKEN` (or
   `VITE_WEB_BRIDGE_TOKEN`); `WEB_BRIDGE_ALLOWLIST`, `WEB_BRIDGE_PORT`,
-  `WEB_BRIDGE_HEADLESS`, and `WEB_BRIDGE_BROWSER` are bridge-side only (no
-  `VITE_` prefix) and never shipped to the browser.
+  `WEB_BRIDGE_HEADLESS`, `WEB_BRIDGE_BROWSER`, `WEB_BRIDGE_CDP`, and
+  `WEB_BRIDGE_CDP_ENDPOINT` are bridge-side only (no `VITE_` prefix) and never
+  shipped to the browser.
 - Gemini `AQ.` keys (the new AI Studio format) must be sent via the
   `x-goog-api-key` header; the adapter does this.
 - AI replies retry once on 429/5xx/network errors, then fall back to a

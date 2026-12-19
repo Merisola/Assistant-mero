@@ -8,6 +8,7 @@ dist-ssr
 # Local env files (API keys)
 .env.local
 .env.*.local
+bridge/web/allowlist.local.json
 
 # Logs
 *.log

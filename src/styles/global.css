@@ -935,3 +935,18 @@ body.pip .stage:hover .hold {
     grid-template-columns: 1fr;
   }
 }
+/* Domain approvals remain visible on every page, without covering the whole app. */
+.web-domain-prompt {
+  position: fixed;
+  z-index: 10000;
+  right: 20px;
+  bottom: 20px;
+  max-width: min(420px, calc(100vw - 40px));
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--pan);
+  color: var(--tx);
+  box-shadow: 0 8px 28px var(--line);
+}
+.web-domain-buttons { display: flex; flex-wrap: wrap; gap: 8px; }

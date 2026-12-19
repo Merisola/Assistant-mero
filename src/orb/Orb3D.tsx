@@ -128,9 +128,10 @@ export function Orb3D() {
 
         const s = SHAPE[statusRef.current];
         const isMero = personaRef.current.id === 'mero';
+        const isTester = personaRef.current.id === 'tester';
         const ta = s[0] * (isMero ? 0.6 : 1);
         const tf = s[1] * (isMero ? 1.7 : 1);
-        const sp = s[2] * (isMero ? 1.3 : 1);
+        const sp = s[2] * (isMero ? 1.3 : isTester ? 0.85 : 1);
         uniforms.uAmp.value += (ta - uniforms.uAmp.value) * 0.08;
         uniforms.uFreq.value += (tf - uniforms.uFreq.value) * 0.08;
         uniforms.uT.value += dt * sp;
