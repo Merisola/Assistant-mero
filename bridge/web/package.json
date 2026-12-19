@@ -1,0 +1,14 @@
+{
+  "name": "ultron-web-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-only Playwright web bridge for Ultron's browsing agent",
+  "scripts": {
+    "start": "node server.mjs",
+    "install-browser": "playwright install chromium"
+  },
+  "dependencies": {
+    "playwright": "^1.66.1"
+  }
+}

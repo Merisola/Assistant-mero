@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dani · ready</title>
+<meta name="claude:search" content="A prototype of a personal desktop AI companion with a switchable persona, Dani the friend or Mero the assistant. It has a liquid 3D orb with listening, thinking and speaking states, a lighter 2D fallback, a floating pop-out window, focus scene, hold-space push-to-talk, simulated screen share, approval cards, and a full settings page with color themes, fonts, backgrounds, blur, dim and backup. Dark plum with honey accent by default; similar to a Jarvis-style voice assistant.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" id="fav" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%231a1422'/%3E%3C/svg%3E">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Fraunces:wght@500;700&family=Nunito:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#171020;--pan:#211830;--line:#35294a;--tx:#f2ecfa;--mu:#a094b8;--ac:#f4b860;--ink:#251703;--rose:#f27ba0;--lav:#a99bff;--f:Figtree,system-ui,sans-serif;--blur:8px;--r:16px;--bgo:.8;
+--acx:color-mix(in srgb,var(--ac) 16%,var(--bg));--glass:color-mix(in srgb,var(--pan) 72%,transparent);--bar:color-mix(in srgb,var(--bg) 70%,transparent);
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--tx);font:15px/1.55 var(--f);overflow:hidden}
+h1,h2,h3{font-weight:700;letter-spacing:-.01em}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer;background:var(--glass);border:1px solid var(--line);border-radius:calc(var(--r)*.65);padding:8px 14px}
+button:hover{border-color:var(--ac)}
+:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+.pri{background:var(--ac);color:var(--ink);border-color:transparent;font-weight:600}
+.bg{position:fixed;inset:0;z-index:0;opacity:var(--bgo)}
+.bg.glow{background:radial-gradient(60% 50% at 25% 15%,color-mix(in srgb,var(--ac) 32%,transparent),transparent),radial-gradient(50% 50% at 85% 85%,color-mix(in srgb,var(--lav) 28%,transparent),transparent)}
+.bg.aurora{background:linear-gradient(115deg,color-mix(in srgb,var(--ac) 30%,transparent),color-mix(in srgb,var(--lav) 30%,transparent),color-mix(in srgb,var(--rose) 22%,transparent),color-mix(in srgb,var(--ac) 30%,transparent));background-size:300% 300%;animation:dr 22s ease-in-out infinite alternate}
+@keyframes dr{to{background-position:100% 50%}}
+.bg canvas{width:100%;height:100%}
+.app{position:relative;z-index:1;height:100%;display:grid;grid-template-rows:auto 1fr}
+.top{display:flex;align-items:center;gap:12px;padding:12px 22px;border-bottom:1px solid var(--line);background:var(--bar);backdrop-filter:blur(var(--blur))}
+.grow{flex:1}
+.ind{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mu);padding:5px 11px;border:1px solid var(--line);border-radius:99px}
+.ind i{width:8px;height:8px;border-radius:50%;background:var(--line)}
+.ind.on{color:var(--tx);border-color:var(--rose)}.ind.on i{background:var(--rose)}
+.stop{border-color:var(--rose);color:var(--rose);background:none}
+.body{display:grid;grid-template-columns:200px minmax(0,1fr) 280px;min-height:0}
+.side,.right{background:var(--bar);backdrop-filter:blur(var(--blur));overflow-y:auto}
+.side{padding:16px 12px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
+.who{display:flex;gap:12px;align-items:center;padding:6px 8px 14px}
+.av{width:44px;height:44px;border-radius:calc(var(--r)*.8);background:var(--ac);color:var(--ink);display:grid;place-items:center;font-size:22px;font-weight:700;flex:none}
+.who small{color:var(--mu);display:block;line-height:1.2}
+.nav{background:none;border:0;text-align:left;color:var(--mu);width:100%}
+.nav.sel{background:var(--glass);color:var(--tx);border:1px solid var(--line)}
+.mid{display:flex;flex-direction:column;min-height:0;min-width:0}
+.page{display:none;flex:1;min-height:0;flex-direction:column}
+.page.show{display:flex}
+.stage{display:flex;flex-direction:column;align-items:center;padding:18px 20px 8px;text-align:center}
+.stage:fullscreen{justify-content:center;background:var(--bg)}
+.orbwrap{position:relative;width:160px;height:160px;display:grid;place-items:center}
+.orb{width:100px;height:100px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff3dc,var(--ac) 45%,color-mix(in srgb,var(--ac) 25%,#000) 100%)}
+.ring{position:absolute;inset:14px;border-radius:50%;border:2px solid var(--ac);opacity:0}
+#gl{display:none;width:160px;height:160px}
+[data-perf=full] #gl{display:block}[data-perf=full] .orb{display:none}
+.idle .orb{animation:br 5s ease-in-out infinite}
+.listening .ring{border-color:var(--rose);animation:rip 1.4s ease-out infinite}
+.listening .orb{background:radial-gradient(circle at 35% 30%,#ffe3ec,var(--rose) 50%,#6a2442)}
+.thinking .orb{background:conic-gradient(var(--lav),var(--ac),var(--lav));animation:spin 1.6s linear infinite}
+.speaking .orb{animation:sp .5s ease-in-out infinite alternate}
+@keyframes br{50%{transform:scale(1.06)}}@keyframes rip{from{transform:scale(.7);opacity:.9}to{transform:scale(1.2);opacity:0}}
+@keyframes spin{to{transform:rotate(360deg)}}@keyframes sp{to{transform:scale(1.12)}}
+[data-perf=still] *{animation:none!important;transition:none!important}
+.stage h1{font-size:25px;margin-top:6px}
+.stage p,.stage .hold{color:var(--mu);font-size:14px}
+.hold{margin-top:10px;display:flex;gap:10px;align-items:center}
+.tools{display:flex;gap:8px;margin-top:10px}
+.pip .stage p,.pip .hold,.pip .tools{display:none}.pip:hover .hold{display:flex}.pip .stage{padding-top:6px}
+kbd{border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:1px 8px;background:var(--glass);color:var(--tx)}
+#log{flex:1;overflow-y:auto;padding:10px 22px;display:flex;flex-direction:column;gap:12px;min-height:80px}
+.m{max-width:min(620px,92%);padding:10px 14px;border-radius:var(--r);overflow-wrap:anywhere}
+.m.me{align-self:flex-end;background:var(--acx);border:1px solid var(--ac)}
+.m.ai{align-self:flex-start;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur))}
+.m small{display:block;color:var(--mu);margin-bottom:2px}
+.act{border-color:var(--lav)}.act .b{display:flex;gap:8px;margin-top:10px}
+.starts{display:flex;gap:8px;flex-wrap:wrap;padding:6px 22px}
+.starts button{border-radius:99px;font-size:13px;color:var(--mu)}
+.comp{padding:8px 22px 18px;display:flex;gap:8px}
+.comp input{flex:1;min-width:0;background:var(--glass);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px}
+.right{border-left:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:14px}
+.card{background:var(--glass);border:1px solid var(--line);border-radius:var(--r);padding:14px;backdrop-filter:blur(var(--blur))}
+.card h3{font-size:15px;margin-bottom:8px}
+.card p,.muted{color:var(--mu);font-size:13px}
+.scr{height:90px;border-radius:calc(var(--r)*.6);border:1px dashed var(--line);margin:10px 0;display:grid;place-items:center;color:var(--mu);font-size:13px;text-align:center;padding:6px}
+.scr.on{border-style:solid;border-color:var(--rose)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--line);border-radius:99px;padding:3px 6px 3px 11px;font-size:13px;display:flex;gap:6px;align-items:center}
+.chip button{border:0;background:none;padding:0 4px;color:var(--mu)}
+.pwrap{padding:22px;overflow-y:auto;max-width:760px}
+.pwrap .card{margin-top:14px}
+.pick{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}
+.opt{text-align:left;padding:16px;border-radius:var(--r)}
+.opt.sel{border-color:var(--ac);background:var(--acx)}
+.opt b{display:block;font-size:18px}.opt span{color:var(--mu);font-size:13px}
+.sl{display:grid;grid-template-columns:70px 1fr 70px;gap:10px;align-items:center;font-size:13px;color:var(--mu);margin:10px 0}
+input[type=range],input[type=color]{accent-color:var(--ac)}
+.set{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:9px 0;border-bottom:1px solid var(--line)}
+.set:last-child{border:0}
+.set select,.set input[type=number]{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:6px 10px}
+.set input[type=range]{width:46%}
+.sw{display:flex;gap:8px;flex-wrap:wrap}
+.sw button{display:flex;gap:8px;align-items:center;padding:6px 12px 6px 8px}
+.sw i{width:18px;height:18px;border-radius:50%;border:1px solid var(--line)}
+.sw .sel{border-color:var(--ac)}
+.ev{padding:9px 0;border-bottom:1px solid var(--line);font-size:14px;color:var(--mu)}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ac);color:var(--ink);padding:10px 18px;border-radius:99px;font-weight:600;display:none;z-index:9;max-width:90%}
+@media (max-width:1000px){.body{grid-template-columns:1fr}.side{flex-direction:row;border:0;border-bottom:1px solid var(--line);overflow-x:auto;padding:8px}.who{display:none}.right{display:none}.nav{width:auto;white-space:nowrap}}
+</style>
+</head>
+<body>
+<div class="bg glow" id="bg"><canvas id="pc"></canvas></div>
+<div class="app">
+<div class="top">
+ <b style="font-size:18px" id="brand">Dani</b><span class="grow"></span>
+ <span class="ind" id="iMic"><i></i>Mic off</span>
+ <span class="ind" id="iScr"><i></i>Screen off</span>
+ <button class="stop" id="killall">Stop everything</button>
+</div>
+<div class="body">
+ <nav class="side" aria-label="Sections">
+  <div class="who"><div class="av" id="av">D</div><div><b id="wn">Dani</b><small id="wr">Your friend</small></div></div>
+  <button class="nav sel" data-p="talk">Talk</button>
+  <button class="nav" data-p="persona">Persona</button>
+  <button class="nav" data-p="act">Activity</button>
+  <button class="nav" data-p="set">Settings</button>
+ </nav>
+ <div class="mid">
+  <section class="page show" id="talk">
+   <div class="stage idle" id="stage">
+    <div class="orbwrap"><div class="ring"></div><div class="orb"></div><canvas id="gl"></canvas></div>
+    <h1 id="state">Ready when you are</h1>
+    <p id="sub">Nothing is listening or watching right now.</p>
+    <div class="hold"><span>Hold <kbd id="kk">Space</kbd> to talk</span><button id="talkb">Hold to talk</button></div>
+    <div class="tools"><button id="popb">Pop out</button><button id="focb">Focus scene</button></div>
+   </div>
+   <div class="starts" id="starts"></div>
+   <div id="log" aria-live="polite"></div>
+   <form class="comp" id="form"><input id="in" placeholder="Or type here" aria-label="Message"><button class="pri">Send</button></form>
+  </section>
+
+  <section class="page" id="persona"><div class="pwrap">
+   <h2 style="font-size:24px">Who do you want beside you?</h2>
+   <p class="muted">Switch any time. The orb, tab name and icon change with them.</p>
+   <div class="pick">
+    <button class="opt sel" data-w="dani"><b>Dani</b><span>Your friend. Direct, playful, will call out your excuses.</span></button>
+    <button class="opt" data-w="mero"><b>Mero</b><span>Your assistant. Crisp, organized, keeps you on track.</span></button>
+   </div>
+   <div class="card"><h3>How they talk</h3>
+    <div class="sl"><span>Serious</span><input type="range" id="sPlay" value="70" aria-label="Serious to playful"><span>Playful</span></div>
+    <div class="sl"><span>Gentle</span><input type="range" id="sBlunt" value="75" aria-label="Gentle to blunt"><span>Blunt</span></div>
+    <div class="m ai" id="sample" style="margin-top:12px"></div>
+   </div>
+  </div></section>
+
+  <section class="page" id="act"><div class="pwrap">
+   <h2 style="font-size:24px">Activity</h2><p class="muted">Everything turned on, approved or denied.</p>
+   <div id="evs"></div>
+  </div></section>
+
+  <section class="page" id="set"><div class="pwrap">
+   <h2 style="font-size:24px">Settings</h2><p class="muted">Changes apply instantly and are saved on this device.</p>
+   <div class="card"><h3>Appearance</h3>
+    <div class="set"><span>Color theme</span><div class="sw" id="sw"></div></div>
+    <div class="set"><span>Accent color</span><span><input type="color" id="acc" aria-label="Accent color"> <button id="accR">Reset</button></span></div>
+    <div class="set"><span>Font</span><select data-s="font"><option value="sans">Sans</option><option value="serif">Serif</option><option value="round">Rounded</option></select></div>
+    <div class="set"><span>Background</span><select data-s="bg"><option value="glow">Glow</option><option value="aurora">Aurora</option><option value="particles">Particles (Full only)</option><option value="plain">Plain</option></select></div>
+    <div class="set"><span>Dim background</span><input type="range" data-s="dim" min="0" max="80"></div>
+    <div class="set"><span>Panel blur</span><input type="range" data-s="blur" min="0" max="20"></div>
+    <div class="set"><span>Corner radius</span><input type="range" data-s="radius" min="0" max="28"></div>
+   </div>
+   <div class="card"><h3>Performance</h3>
+    <div class="set"><span>Visual level</span><select data-s="perf"><option value="lite">Lite: 2D orb (easy on your laptop)</option><option value="full">Full: 3D orb and particles</option><option value="still">Still: no motion</option></select></div>
+    <div class="set"><span>Frame rate (Full)</span><select data-s="fps"><option value="30">30 fps</option><option value="60">60 fps</option></select></div>
+   </div>
+   <div class="card"><h3>Floating window</h3>
+    <div class="set"><span>Pop-out size</span><select data-s="size"><option value="220">Small</option><option value="280">Medium</option><option value="340">Large</option></select></div>
+    <p class="muted">Pop out needs Chrome or Edge 116+. It shows the orb on top of your other apps; hover it to reveal push-to-talk.</p>
+   </div>
+   <div class="card"><h3>Voice and sound</h3>
+    <div class="set"><span>Push-to-talk key</span><select data-s="ptt"><option value="Space">Space</option><option value="KeyV">V</option></select></div>
+    <div class="set"><span>Speak replies</span><input type="checkbox" data-s="speak"></div>
+    <div class="set"><span>Sound effects</span><input type="checkbox" data-s="sfx"></div>
+   </div>
+   <div class="card"><h3>Privacy and access</h3>
+    <div class="set"><span>Ask before opening apps</span><input type="checkbox" data-s="askApps"></div>
+    <div class="set"><span>Auto-stop mic and screen after</span><select data-s="autoOff"><option value="0">Never</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="60">1 hour</option></select></div>
+   </div>
+   <div class="card"><h3>Backup</h3>
+    <p class="muted" style="margin-bottom:10px">Save your look and settings as a file, like your Anchor Tab favorite look.</p>
+    <button class="pri" id="exp">Export settings</button> <button id="imp">Import settings</button> <button id="rst">Reset to default</button>
+    <input type="file" id="file" accept=".json" hidden>
+   </div>
+  </div></section>
+ </div>
+ <aside class="right">
+  <div class="card"><h3>Show me your screen</h3>
+   <div class="scr" id="scr">Not sharing. I can’t see anything.</div>
+   <div style="display:flex;gap:8px"><select id="src" aria-label="Source" style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:8px"><option>Active window</option><option>One snapshot</option></select><button class="pri" id="shareb">Share</button></div>
+  </div>
+  <div class="card"><h3>What I know about you</h3><p style="margin-bottom:8px">Tap × to make me forget one.</p><div class="chips" id="mem"></div></div>
+  <div class="card"><h3>Simulation</h3><p>No mic, screen, storage of chats or network is used. Replies are canned.</p></div>
+ </aside>
+</div>
+</div>
+<div id="toast" role="status"></div>
+
+<script>
+var $=function(i){return document.getElementById(i)},root=document.documentElement;
+var T={plum:{bg:"#171020",pan:"#211830",line:"#35294a",tx:"#f2ecfa",mu:"#a094b8",ac:"#f4b860"},sage:{bg:"#121712",pan:"#1b231c",line:"#2e3a2f",tx:"#e9f0e6",mu:"#97a595",ac:"#9bc59d"},ocean:{bg:"#0e1620",pan:"#152231",line:"#243649",tx:"#e6f0fa",mu:"#8fa5bb",ac:"#5cc8e8"},rose:{bg:"#1c1015",pan:"#2a1820",line:"#44272f",tx:"#fbeaf0",mu:"#bb96a3",ac:"#f27ba0"},graphite:{bg:"#131313",pan:"#1d1d1d",line:"#303030",tx:"#ededed",mu:"#9a9a9a",ac:"#d9d9d9"},paper:{bg:"#f5f2fa",pan:"#ffffff",line:"#ddd5ea",tx:"#21172e",mu:"#6c6085",ac:"#b8680b"}};
+var F={sans:"Figtree,system-ui,sans-serif",serif:"Fraunces,Georgia,serif",round:"Nunito,system-ui,sans-serif"};
+var D={theme:matchMedia("(prefers-color-scheme: light)").matches?"paper":"plum",accent:"",font:"sans",bg:"glow",dim:20,blur:8,radius:16,perf:matchMedia("(prefers-reduced-motion: reduce)").matches?"still":"lite",fps:30,size:280,ptt:"Space",speak:true,sfx:false,askApps:true,autoOff:0};
+var S=Object.assign({},D);try{Object.assign(S,JSON.parse(localStorage.getItem("danicfg")||"{}"))}catch(e){}
+var P={dani:{n:"Dani",r:"Your friend",g:"D",hi:"Hey Meron. What are we untangling today?",st:["Plan my day","I’m stuck on something","Rehearse a hard conversation","Open Calculator"]},
+ mero:{n:"Mero",r:"Your assistant",g:"M",hi:"Good to see you, Meron. What’s the priority?",st:["Plan my day","Draft my standup","Summarize these notes","Open Calculator"]}};
+var who="dani",cur="idle",listening=false,sharing=false,pipw=null,busyT,offT,AC;
+var LBL={idle:["Ready when you are","Nothing is listening or watching right now.","ready"],listening:["Listening…","Simulated. No real microphone.","listening"],thinking:["Thinking…","One sec.","thinking"],speaking:["Talking…","Simulated voice reply.","talking"]};
+var SC={idle:null,listening:"#f27ba0",thinking:"#a99bff",speaking:"#ffd9a0"};
+function lum(h){var n=parseInt(h.slice(1),16);return(.299*(n>>16)+.587*(n>>8&255)+.114*(n&255))/255}
+function toast(t){var e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(e.t);e.t=setTimeout(function(){e.style.display="none"},3500)}
+function ac(){return S.accent||T[S.theme].ac}
+function col(s){return SC[s]||ac()}
+function fav(){var c=col(cur),svg="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='16' fill='#171020'/><circle cx='16' cy='16' r='9' fill='none' stroke='"+c+"' stroke-width='2.5'/><circle cx='16' cy='16' r='4.5' fill='"+c+"'/></svg>";$("fav").href="data:image/svg+xml,"+encodeURIComponent(svg)}
+function apply(){var t=T[S.theme],st=root.style,k;for(k in t)st.setProperty("--"+k,t[k]);
+ st.setProperty("--ac",ac());st.setProperty("--ink",lum(ac())>.55?"#1a1206":"#fff");st.setProperty("--f",F[S.font]);
+ st.setProperty("--blur",S.blur+"px");st.setProperty("--r",S.radius+"px");st.setProperty("--bgo",(100-S.dim)/100);
+ var b=S.bg==="particles"&&S.perf!=="full"?"glow":S.bg;$("bg").className="bg "+b;root.dataset.perf=S.perf;
+ $("acc").value=ac();document.querySelectorAll("#sw button").forEach(function(x){x.classList.toggle("sel",x.dataset.t===S.theme)});
+ $("kk").textContent=S.ptt==="Space"?"Space":"V";fav();
+ if(pipw)pipw.document.documentElement.style.cssText=st.cssText;
+ try{localStorage.setItem("danicfg",JSON.stringify(S))}catch(e){}
+ if(S.perf==="full")load3(startLoop);else gen++}
+function setS(s){cur=s;$("stage").className="stage "+s;$("state").textContent=LBL[s][0];$("sub").textContent=LBL[s][1];document.title=P[who].n+" · "+LBL[s][2];fav();blip(s==="listening"?660:s==="idle"?440:0)}
+function ev(t){var d=document.createElement("div");d.className="ev";d.textContent=new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})+"  "+t;$("evs").prepend(d)}
+function say(c,t){var d=document.createElement("div");d.className="m "+c;var s=document.createElement("small");s.textContent=c==="me"?"You":P[who].n;d.append(s,document.createTextNode(t));$("log").append(d);$("log").scrollTop=1e9;return d}
+function blip(f){if(!f||!S.sfx)return;try{AC=AC||new AudioContext();var o=AC.createOscillator(),g=AC.createGain();o.frequency.value=f;g.gain.value=.04;o.connect(g);g.connect(AC.destination);o.start();o.stop(AC.currentTime+.08)}catch(e){}}
+function body(){var pl=$("sPlay").value>60,bl=$("sBlunt").value>60;
+ if(who==="dani")return(pl?"Okay, plot twist: ":"")+"start with whatever is blocking someone else, then do one hard thing before lunch."+(bl?" And “one more tab” isn’t progress.":" Take it at your pace though.")+" What are you dodging?";
+ return(pl?"Happy to. ":"Understood. ")+"Order: 1) anything blocking others, 2) deep work, 3) admin."+(bl?" Item 3 can wait.":" Shift it if you need to.")+" Want a checklist?"}
+function reply(t){setS("thinking");clearTimeout(busyT);busyT=setTimeout(function(){
+ if(/open/i.test(t)){
+  if(!S.askApps){say("ai","Opened Calculator (simulated). You turned approvals off for apps.");ev("Open Calculator (no approval needed, not run)");setS("idle");return}
+  var d=say("ai act","I’d like to open Calculator. Is that okay?"),b=document.createElement("div");b.className="b";
+  [["Approve","pri"],["Deny",""]].forEach(function(x){var k=document.createElement("button");k.textContent=x[0];k.className=x[1];k.onclick=function(){b.remove();d.append(document.createTextNode(x[0]==="Approve"?" Approved. In the real version it would open now.":" Denied. I won’t touch anything."));ev("Open Calculator "+(x[0]==="Approve"?"approved (not run)":"denied"))};b.append(k)});
+  d.append(b);setS("idle");return}
+ say("ai",body());if(!S.speak){setS("idle");return}setS("speaking");busyT=setTimeout(function(){setS("idle")},1800)},900)}
+function send(t){if(!t.trim())return;say("me",t);ev("Message sent");reply(t)}
+function armOff(){clearTimeout(offT);if(+S.autoOff&&(sharing||listening))offT=setTimeout(function(){killall();toast("Auto-stopped mic and screen")},S.autoOff*60000)}
+function talk(on){if(on===listening)return;listening=on;$("iMic").classList.toggle("on",on);$("iMic").lastChild.textContent=on?"Mic on":"Mic off";
+ if(on){setS("listening");ev("Mic on (simulated)");armOff()}else{ev("Mic off");send("[Voice] Help me plan my afternoon.")}}
+function share(on){sharing=on;$("scr").classList.toggle("on",on);$("scr").textContent=on?"Demo window. This is not your real screen.":"Not sharing. I can’t see anything.";$("shareb").textContent=on?"Stop":"Share";$("iScr").classList.toggle("on",on);$("iScr").lastChild.textContent=on?"Screen on":"Screen off";ev(on?"Screen share on: "+$("src").value+" (demo)":"Screen share off");armOff()}
+function killall(){if(listening){listening=false;$("iMic").classList.remove("on");$("iMic").lastChild.textContent="Mic off"}if(sharing)share(false);setS("idle");ev("Everything stopped")}
+function setW(w){who=w;var p=P[w];$("brand").textContent=p.n;$("wn").textContent=p.n;$("wr").textContent=p.r;$("av").textContent=p.g;$("log").textContent="";say("ai",p.hi);
+ $("starts").textContent="";p.st.forEach(function(s){var b=document.createElement("button");b.textContent=s;b.onclick=function(){send(s)};$("starts").append(b)});
+ document.querySelectorAll(".opt").forEach(function(o){o.classList.toggle("sel",o.dataset.w===w)});sample();setS("idle");ev("Persona: "+p.n)}
+function sample(){$("sample").textContent="";var s=document.createElement("small");s.textContent=P[who].n;$("sample").append(s,document.createTextNode(body()))}
+
+/* 3D orb (Full only) */
+var gen=0,R,mesh,U,last=0,pcx,pts=[];
+var G={idle:[.12,1.6,.5],listening:[.3,3,1.6],thinking:[.2,2.2,3.5],speaking:[.26,2,2.2]};
+function load3(cb){if(window.THREE)return cb();if(load3.l)return;load3.l=1;var s=document.createElement("script");s.src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js";s.onload=cb;s.onerror=function(){fb("3D library didn’t load")};document.head.append(s)}
+function fb(m){load3.l=0;S.perf="lite";document.querySelector("[data-s=perf]").value="lite";toast(m+". Switched to Lite.");ev(m+", switched to Lite");apply()}
+function init3(){if(R)return true;try{R=new THREE.WebGLRenderer({canvas:$("gl"),alpha:true,antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,1.5));R.setSize(160,160,false)}catch(e){R=null;fb("WebGL isn’t available");return false}
+ U={uT:{value:0},uAmp:{value:.12},uFreq:{value:1.6},uC1:{value:new THREE.Color(ac())},uC2:{value:new THREE.Color("#222")}};
+ mesh=new THREE.Mesh(new THREE.IcosahedronGeometry(1,3),new THREE.ShaderMaterial({uniforms:U,
+  vertexShader:"uniform float uT,uAmp,uFreq;varying vec3 vN;void main(){vec3 p=position;float d=sin(p.x*uFreq+uT)*sin(p.y*uFreq*1.1+uT*1.3)*sin(p.z*uFreq*.9+uT*.7);p+=normal*d*uAmp;vN=normalize(normalMatrix*normal);gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.);}",
+  fragmentShader:"uniform vec3 uC1,uC2;varying vec3 vN;void main(){float f=pow(1.-max(dot(normalize(vN),vec3(0.,0.,1.)),0.),1.6);gl_FragColor=vec4(mix(uC2,uC1,f)+f*.22,1.);}"}));
+ R.scene=new THREE.Scene();R.scene.add(mesh);R.cam=new THREE.PerspectiveCamera(40,1,.1,10);R.cam.position.z=3.6;
+ for(var i=0;i<50;i++)pts.push([Math.random(),Math.random(),Math.random()*.0004+.0001,Math.random()*2+1]);return true}
+function startLoop(){if(!init3())return;var g=++gen;last=performance.now();(function L(t){if(g!==gen||S.perf!=="full")return;(pipw||window).requestAnimationFrame(L);
+ if(t-last<1000/S.fps-2)return;var dt=Math.min((t-last)/1000,.1);last=t;
+ var m=who==="mero",s=G[cur],ta=s[0]*(m?.6:1),tf=s[1]*(m?1.7:1),sp=s[2]*(m?1.3:1);
+ U.uAmp.value+=(ta-U.uAmp.value)*.08;U.uFreq.value+=(tf-U.uFreq.value)*.08;U.uT.value+=dt*sp;
+ var c=new THREE.Color(col(cur));U.uC1.value.lerp(c,.1);U.uC2.value.copy(U.uC1.value).multiplyScalar(.18);
+ mesh.rotation.y+=dt*.3;R.render(R.scene,R.cam);
+ if(S.bg==="particles"&&!document.hidden)drawP()})(last)}
+function drawP(){var c=$("pc");if(c.width!==c.clientWidth||c.height!==c.clientHeight){c.width=c.clientWidth;c.height=c.clientHeight}
+ pcx=pcx||c.getContext("2d");pcx.clearRect(0,0,c.width,c.height);pcx.fillStyle=ac();
+ pts.forEach(function(p){p[1]-=p[2];if(p[1]<0)p[1]=1;pcx.globalAlpha=.5;pcx.beginPath();pcx.arc(p[0]*c.width,p[1]*c.height,p[3],0,6.3);pcx.fill()})}
+
+/* floating pop-out */
+function pop(){if(pipw){pipw.close();return}
+ if(!window.documentPictureInPicture){toast("Pop out needs Chrome or Edge 116+, opened from a normal page.");return}
+ documentPictureInPicture.requestWindow({width:+S.size,height:+S.size+40}).then(function(w){pipw=w;
+  [].forEach.call(document.styleSheets,function(sh){try{var s=document.createElement("style");s.textContent=[].map.call(sh.cssRules,function(r){return r.cssText}).join("");w.document.head.append(s)}catch(e){if(sh.href){var l=document.createElement("link");l.rel="stylesheet";l.href=sh.href;w.document.head.append(l)}}});
+  w.document.documentElement.style.cssText=root.style.cssText;w.document.documentElement.dataset.perf=S.perf;w.document.body.className="pip";w.document.body.style.cssText="margin:0;overflow:hidden;background:var(--bg);color:var(--tx);font:15px/1.5 var(--f)";
+  w.document.body.append($("stage"));$("popb").hidden=false;
+  w.addEventListener("keydown",kd);w.addEventListener("keyup",ku);w.addEventListener("mouseup",function(){talk(false)});
+  w.addEventListener("pagehide",function(){pipw=null;$("talk").prepend($("stage"));ev("Pop-out closed");if(S.perf==="full")startLoop()});
+  ev("Popped out");if(S.perf==="full")startLoop()}).catch(function(){toast("Couldn’t open the pop-out. Click the button again.")})}
+function kd(e){if(e.code===S.ptt&&!e.repeat&&!/INPUT|SELECT|BUTTON/.test(e.target.tagName)){e.preventDefault();talk(true)}}
+function ku(e){if(e.code===S.ptt)talk(false)}
+
+/* wiring */
+document.querySelectorAll(".opt").forEach(function(o){o.onclick=function(){setW(o.dataset.w)}});
+["sPlay","sBlunt"].forEach(function(i){$(i).oninput=sample});
+document.querySelectorAll(".nav").forEach(function(n){n.onclick=function(){document.querySelectorAll(".nav").forEach(function(x){x.classList.toggle("sel",x===n)});document.querySelectorAll(".page").forEach(function(p){p.classList.toggle("show",p.id===n.dataset.p)})}});
+$("form").onsubmit=function(e){e.preventDefault();send($("in").value);$("in").value=""};
+$("talkb").onmousedown=$("talkb").ontouchstart=function(){talk(true)};
+window.addEventListener("mouseup",function(){talk(false)});window.addEventListener("touchend",function(){talk(false)});
+window.addEventListener("keydown",kd);window.addEventListener("keyup",ku);
+$("shareb").onclick=function(){share(!sharing)};$("killall").onclick=killall;
+$("popb").onclick=pop;$("focb").onclick=function(){$("stage").requestFullscreen&&$("stage").requestFullscreen().catch(function(){toast("Full screen was blocked.")})};
+var mem=["Prefers blunt feedback","Aiming for a senior PM role","Mentors people in tech","Likes a bit of goofiness"];
+function rm(){$("mem").textContent="";mem.forEach(function(m,i){var c=document.createElement("span");c.className="chip";c.textContent=m;var x=document.createElement("button");x.textContent="×";x.setAttribute("aria-label","Forget: "+m);x.onclick=function(){mem.splice(i,1);ev("Forgot: "+m);rm()};c.append(x);$("mem").append(c)})}
+/* settings */
+Object.keys(T).forEach(function(k){var b=document.createElement("button");b.dataset.t=k;var i=document.createElement("i");i.style.background=T[k].ac;b.append(i,document.createTextNode(k[0].toUpperCase()+k.slice(1)));b.onclick=function(){S.theme=k;S.accent="";apply()};$("sw").append(b)});
+$("acc").oninput=function(){S.accent=this.value;apply()};$("accR").onclick=function(){S.accent="";apply()};
+function sync(){document.querySelectorAll("[data-s]").forEach(function(e){var v=S[e.dataset.s];if(e.type==="checkbox")e.checked=v;else e.value=v})}
+document.querySelectorAll("[data-s]").forEach(function(e){e.oninput=e.onchange=function(){var k=e.dataset.s;S[k]=e.type==="checkbox"?e.checked:e.type==="range"?+e.value:e.value;apply()}});
+$("exp").onclick=function(){var a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(S,null,2)],{type:"application/json"}));a.download="dani-favorite-look.json";a.click();toast("Exported dani-favorite-look.json")};
+$("imp").onclick=function(){$("file").click()};
+$("file").onchange=function(){var f=this.files[0];if(!f)return;var r=new FileReader();r.onload=function(){try{Object.assign(S,JSON.parse(r.result));sync();apply();toast("Settings imported")}catch(e){toast("That file isn’t a settings backup.")}};r.readAsText(f)};
+$("rst").onclick=function(){S=Object.assign({},D);sync();apply();toast("Back to default")};
+sync();rm();apply();setW("dani");$("evs").textContent="";ev("Session started, nothing on");
+</script>
+</body>
+</html>
