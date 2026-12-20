@@ -13,14 +13,17 @@ export function Stage() {
     toggleFocus,
     stageRef,
     pip,
+    messages,
+    domainApprovals,
   } = useUltron();
   const label = STATUS_LABEL[status];
+  const waiting = messages.some((m) => m.approval?.status === 'pending') || domainApprovals.some((d) => d.status === 'pending');
   const keyLabel = settings.ptt === 'Space' ? 'Space' : 'V';
 
   return (
-    <div className={`stage ${status}`} id="stage" ref={stageRef}>
+    <div className={`stage ${status}${waiting ? ' waiting' : ''}`} id="stage" ref={stageRef}>
       <Orb />
-      <h1>{label.title}</h1>
+      <h1>{waiting ? 'Waiting for you' : label.title}</h1>
       <p>{status === 'listening' && interim ? interim : label.sub}</p>
       <div className="hold">
         <span>

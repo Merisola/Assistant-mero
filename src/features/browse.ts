@@ -40,17 +40,41 @@ export const WEB_CDP_HINT = 'bridge\\launch_cdp.cmd';
 export interface PageBundle {
   url: string;
   title: string;
+  navSeq?: string;
+  snapshotId?: string;
+  interactiveFound?: number;
+  interactiveShown?: number;
+  /** Main-document status when known, not a subresource error. */
+  httpStatus?: number | null;
+  /** Heuristic only: a successful page may legitimately contain this text. */
+  softNotFound?: boolean;
   /** One line per interactive element / heading, refs like [e3]. */
   snapshot: string;
   /** Visible page text (already truncated by the bridge). */
   text: string;
   /** JPEG screenshot data URL. */
   screenshot: string;
+  diagnostics?: {
+    requests: { kind: string; host: string; type: string; reason: string; count: number }[];
+    hosts?: { host: string; kind: string; outcome: 'allowed' | 'denied' | 'timeout' | 'failed' | 'http'; count: number; lastSeenMs: number }[];
+    selectors: { selector: string; matched: number; visible: number }[];
+    dialogs?: number;
+    interactiveFound?: number;
+    interactiveShown?: number;
+    pendingHosts: { host: string; kind: string; count: number }[];
+    settled?: 'quiet' | 'cap' | 'pending-hosts';
+    settleElapsedMs?: number;
+    /** Active HTTP requests, excluding requests waiting for domain approval. */
+    inFlight?: number;
+    waitingOnHosts?: string[];
+    autoRetried?: boolean;
+    screenshotError?: string;
+  };
 }
 
 export type WebResult<T> =
   | ({ ok: true } & T)
-  | { ok: false; error: string; offline?: boolean; code?: string };
+  | { ok: false; error: string; offline?: boolean; code?: string; freshPage?: PageBundle };
 
 export interface WebCdpHealth {
   /** True when the Web Bridge runs with WEB_BRIDGE_CDP=true. */
@@ -148,6 +172,7 @@ async function postBridge<T>(
       ok: false,
       error: typeof data?.error === 'string' && data.error ? data.error : `Web Bridge returned HTTP ${res.status}`,
       code: typeof data?.code === 'string' ? data.code : undefined,
+      freshPage: data?.freshPage && typeof data.freshPage === 'object' ? data.freshPage as unknown as PageBundle : undefined,
     };
   } catch {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -161,9 +186,14 @@ async function postBridge<T>(
   }
 }
 
-/** Navigate to an allowlisted URL (or refresh the current page) and read it. */
-export function browsePage(url?: string, signal?: AbortSignal): Promise<WebResult<PageBundle>> {
-  return postBridge<PageBundle>('/browse', url ? { url } : {}, 90000, signal);
+/** Navigate if needed, or read the current page; refresh forces navigation. */
+export function browsePage(url?: string, signal?: AbortSignal, refresh = false): Promise<WebResult<PageBundle>> {
+  return postBridge<PageBundle>('/browse', { ...(url ? { url } : {}), ...(refresh ? { refresh: true } : {}) }, 90000, signal);
+}
+
+/** Locate a unique visible text match without performing a click. */
+export function findVisibleText(text: string, expectedUrl: string, signal?: AbortSignal): Promise<WebResult<{ ref: string; text: string; url: string }>> {
+  return postBridge('/find', { text, expectedUrl }, 15000, signal);
 }
 
 export interface WebActionRequest {
@@ -171,9 +201,11 @@ export interface WebActionRequest {
   ref?: string;
   text?: string;
   expectedUrl?: string;
+  expectedNav?: string;
+  expectedSnapshot?: string;
 }
 
-export type WebActionBundle = PageBundle & { action?: string; summary?: string };
+export type WebActionBundle = PageBundle & { action?: string; summary?: string; typingMethod?: 'fill' | 'keystrokes'; submitState?: { before: boolean[] | null; after: boolean[] | null } };
 
 /** Ask the bridge to run a guarded page action. Caller must have user approval. */
 export function webAction(
@@ -196,8 +228,17 @@ export const BROWSING_TOOLS: ToolDefinition[] = [
           type: 'string',
           description: 'Full http(s) URL to open. Omit to read the current page without navigating.',
         },
+        refresh: {
+          type: 'boolean',
+          description: 'Set true only when an actual reload or repeated navigation is explicitly needed. If url is omitted, reload the current page.',
+        },
       },
     },
+  },
+  {
+    name: 'find_visible_text',
+    description: 'Find one exact visible text match, including in open shadow DOM, and return a ref for an approved click. Does not click. Use when the normal snapshot misses a control; ambiguous or hidden matches are refused.',
+    parameters: { type: 'object', properties: { text: { type: 'string', description: 'Exact visible text to find (1–120 characters).' } }, required: ['text'] },
   },
   {
     name: 'click_element',
@@ -268,6 +309,16 @@ export function hostOf(url: string): string {
     return new URL(url).hostname.replace(/^www\./i, '');
   } catch {
     return url;
+  }
+}
+
+/** Match navigation URLs without fragments or trailing slashes. */
+export function navigationKey(raw: string): string {
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`);
+    return url.origin + (url.pathname.replace(/\/+$/, '') || '/') + url.search;
+  } catch {
+    return '';
   }
 }
 

@@ -1,17 +1,19 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { useUltron } from '../state/AppContext';
+import { MarkdownReply } from './MarkdownReply';
 
 export function ChatLog() {
   const { messages, approve, persona } = useUltron();
   const logRef = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = logRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && follow.current) el.scrollTop = el.scrollHeight;
   }, [messages]);
 
   return (
-    <div id="log" ref={logRef} aria-live="polite">
+    <div id="log" ref={logRef} aria-live="polite" onScroll={(event) => { const el = event.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
       {messages.map((m) => {
         if (m.tool) {
           const bad = m.tool.status === 'error' || m.tool.status === 'blocked';
@@ -45,7 +47,9 @@ export function ChatLog() {
             {m.image ? (
               <img className="shot" src={m.image} alt="Screen snapshot attached to this message" />
             ) : null}
-            <span className="txt">{m.content}</span>
+            {m.role === 'assistant' && !m.approval && !m.error
+              ? <MarkdownReply source={m.content} streaming={!!m.streaming} />
+              : <span className="txt">{m.content}</span>}
             {m.approval && m.approval.status === 'pending' ? (
               <div className="b">
                 <button type="button" className="pri" onClick={() => approve(m.id, true)}>

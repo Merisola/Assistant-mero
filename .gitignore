@@ -9,6 +9,11 @@ dist-ssr
 .env.local
 .env.*.local
 bridge/web/allowlist.local.json
+bridge/web/denylist.local.json
+context/user-context.json
+context/notes/
+context/vera-tasks.md
+/The relationship between the Aspio.md
 
 # Logs
 *.log

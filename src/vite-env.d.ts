@@ -8,6 +8,8 @@ interface ImportMetaEnv {
   readonly VITE_ACTION_BRIDGE_URL?: string;
   readonly VITE_WEB_BRIDGE_TOKEN?: string;
   readonly VITE_WEB_BRIDGE_URL?: string;
+  readonly VITE_CONTEXT_BRIDGE_TOKEN?: string;
+  readonly VITE_CONTEXT_BRIDGE_URL?: string;
 }
 
 interface ImportMeta {

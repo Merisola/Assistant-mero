@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { providerFor } from '../ai/client';
 import { keyFor, modelFor } from '../config/presets';
 import { bridgeHealth } from '../features/actions';
+import { contextHealth } from '../features/context';
 import { webBridgeHealth, WEB_CDP_HINT } from '../features/browse';
 import { useUltron } from '../state/AppContext';
 
@@ -19,6 +20,7 @@ export function RightRail() {
   } = useUltron();
   const [memText, setMemText] = useState('');
   const [bridge, setBridge] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [contextBridge, setContextBridge] = useState<'checking' | 'online' | 'offline'>('checking');
   const [webBridge, setWebBridge] = useState<{
     state: 'checking' | 'online' | 'offline';
     allowlist: string[];
@@ -35,6 +37,7 @@ export function RightRail() {
       void bridgeHealth().then((ok) => {
         if (alive) setBridge(ok ? 'online' : 'offline');
       });
+      void contextHealth().then(() => { if (alive) setContextBridge('online'); }).catch(() => { if (alive) setContextBridge('offline'); });
       void webBridgeHealth().then((health) => {
         if (alive) {
           setWebBridge({
@@ -175,6 +178,9 @@ export function RightRail() {
         </p>
         <p style={{ marginTop: 6 }}>
           Web Bridge: <span className={webBridgeTone}>{webBridgeText}</span>
+        </p>
+        <p style={{ marginTop: 6 }}>
+          Context Bridge: <span className={contextBridge === 'online' ? 'testres ok' : contextBridge === 'offline' ? 'testres bad' : 'muted'}>{contextBridge === 'offline' ? 'offline — run "node bridge/context/server.mjs"' : contextBridge}</span>
         </p>
       </div>
     </aside>

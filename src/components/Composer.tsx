@@ -1,9 +1,19 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useUltron } from '../state/AppContext';
 
 export function Composer() {
   const { send, isStreaming } = useUltron();
   const [text, setText] = useState('');
+  useEffect(() => {
+    const prefill = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      if (typeof detail !== 'string') return;
+      setText((current) => current ? `${current} ${detail}` : detail);
+      document.getElementById('in')?.focus();
+    };
+    window.addEventListener('ultron-prefill', prefill);
+    return () => window.removeEventListener('ultron-prefill', prefill);
+  }, []);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();

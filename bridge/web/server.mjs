@@ -21,8 +21,8 @@
  * Endpoints
  *   GET  /health  -> {"ok": true, "service": "ultron-web-bridge", "allowlist": [...],
  *                    "browser": "...", "cdp": {"enabled", "endpoint", "attached"}}
- *   POST /browse  -> {url?}                     header: X-Action-Token
- *                    navigates (or refreshes) -> {ok, url, title, snapshot, text, screenshot}
+ *   POST /browse  -> {url?, refresh?}           header: X-Action-Token
+ *                    navigates or reads the current page -> page bundle
  *   POST /act     -> {op: click|type|submit|back, ref?, text?}
  *                    guarded page action -> same page bundle, or 403 {code: "BLOCKED"}
  *   POST /close   -> closes the Playwright browser, or detaches in CDP mode
@@ -82,6 +82,7 @@ const MAX_TYPE_CHARS = 500;
 const MAX_URL_CHARS = 2048;
 const NAV_TIMEOUT_MS = 60000;
 const APPROVAL_TIMEOUT_MS = 20000;
+const SUBRESOURCE_APPROVAL_TIMEOUT_MS = 5000;
 const ACTION_TIMEOUT_MS = 60000;
 const SCREENSHOT_QUALITY = 65;
 const DEFAULT_PORT = 8766;
@@ -185,6 +186,12 @@ function normalizeHost(raw) {
 
 const BASE_ALLOWLIST = parseAllowlist(rawSetting('WEB_BRIDGE_ALLOWLIST'));
 const ALLOWLIST_FILE = path.join(__dirname, 'allowlist.local.json');
+const DENYLIST_FILE = path.join(__dirname, 'denylist.local.json');
+const DENYLIST = parseAllowlist(rawSetting('WEB_BRIDGE_DENYLIST') ?? '');
+try {
+  const saved = JSON.parse(fs.readFileSync(DENYLIST_FILE, 'utf8'));
+  if (Array.isArray(saved)) DENYLIST.push(...parseAllowlist(saved.filter((x) => typeof x === 'string').join(',')));
+} catch { /* no local denylist */ }
 let extraAllowlist = [];
 try {
   const saved = JSON.parse(fs.readFileSync(ALLOWLIST_FILE, 'utf8'));
@@ -194,6 +201,8 @@ const sessionAllowed = new Set();
 const sessionDenied = new Set();
 const pendingHosts = new Map();
 const pendingIds = new Map();
+// Retain recent outcomes so a second decision cannot be mistaken for expiry.
+const hostDecisions = new Map();
 function effectiveAllowlist() { return [...new Set([...BASE_ALLOWLIST, ...extraAllowlist, ...sessionAllowed])]; }
 function saveExtra(host, add) {
   const next = add ? [...new Set([...extraAllowlist, host])] : extraAllowlist.filter((h) => h !== host);
@@ -206,34 +215,60 @@ function saveExtra(host, add) {
 
 function hostAllowed(hostname) {
   const host = normalizeHost(hostname);
-  if (!host) return false;
+  if (!host || hostDenied(host)) return false;
   return effectiveAllowlist().some((d) => host === d || host.endsWith('.' + d));
+}
+
+function hostDenied(hostname) {
+  const host = normalizeHost(hostname);
+  return !!host && DENYLIST.some((d) => host === d || host.endsWith('.' + d));
 }
 
 function ensureHostAllowed(hostname, kind = 'request') {
   const host = normalizeHost(hostname);
   if (!host) return Promise.resolve('denied');
+  // Explicit denies take precedence over base, saved and session approvals.
+  if (hostDenied(host)) return Promise.resolve('denied');
   if (hostAllowed(host)) return Promise.resolve('allowed');
   if (sessionDenied.has(host)) return Promise.resolve('denied');
   let pending = pendingHosts.get(host);
-  if (pending) { pending.count++; return pending.promise; }
+  if (pending) {
+    pending.count++;
+    // A navigation joining a subresource prompt still gets its full window.
+    if (kind === 'navigation' && pending.expiresAt < Date.now() + APPROVAL_TIMEOUT_MS) {
+      pending.kind = 'navigation';
+      pending.expiresAt = Date.now() + APPROVAL_TIMEOUT_MS;
+      clearTimeout(pending.timer);
+      pending.timer = setTimeout(() => pending.finish('timeout'), APPROVAL_TIMEOUT_MS);
+    }
+    return waitForHostDecision(pending, kind);
+  }
   let resolve;
   const promise = new Promise((r) => { resolve = r; });
-  const deadline = new AbortController();
-  pending = { id: randomUUID(), host, kind, count: 1, expiresAt: Date.now() + APPROVAL_TIMEOUT_MS, promise, resolve, deadline };
+  const timeout = kind === 'navigation' ? APPROVAL_TIMEOUT_MS : SUBRESOURCE_APPROVAL_TIMEOUT_MS;
+  pending = { id: randomUUID(), host, kind, count: 1, expiresAt: Date.now() + timeout, promise, resolve };
   const finish = (decision) => {
     if (!pendingIds.has(pending.id)) return;
     clearTimeout(pending.timer);
     pendingHosts.delete(host);
     pendingIds.delete(pending.id);
+    hostDecisions.set(pending.id, decision);
+    if (hostDecisions.size > 500) hostDecisions.delete(hostDecisions.keys().next().value);
     resolve(decision);
   };
   pending.finish = finish;
-  deadline.signal.addEventListener('abort', () => finish('timeout'), { once: true });
-  pending.timer = setTimeout(() => deadline.abort('approval timeout'), APPROVAL_TIMEOUT_MS);
+  pending.timer = setTimeout(() => finish('timeout'), timeout);
   pendingHosts.set(host, pending);
   pendingIds.set(pending.id, pending);
-  return promise;
+  return waitForHostDecision(pending, kind);
+}
+
+function waitForHostDecision(pending, kind) {
+  if (kind === 'navigation') return pending.promise;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve('timeout'), SUBRESOURCE_APPROVAL_TIMEOUT_MS);
+    pending.promise.then((decision) => { clearTimeout(timer); resolve(decision); });
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,7 +277,7 @@ function ensureHostAllowed(hostname, kind = 'request') {
 
 const PASSWORD_AUTOCOMPLETE = /(?:^|\s)(current-password|new-password|one-time-code)(?:\s|$)/i;
 const PASSWORD_HINT = /\b(password|passwd|passcode|pwd)\b/i;
-const PAYMENT_AUTOCOMPLETE = /(?:^|\s)(cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|cc-name|cc-type)(?:\s|$)/i;
+const PAYMENT_AUTOCOMPLETE = /(?:^|\s)cc-[a-z-]+(?:\s|$)/i;
 const PAYMENT_HINT =
   /\b(cvv|cvc|csc|security code|card number|credit card|debit card|cardholder|expiry date|expiration date|routing number|iban|account number|sort code)\b/i;
 
@@ -365,6 +400,61 @@ async function launchBrowser() {
   );
 }
 
+// Bounded, host-only diagnostics avoid exposing URLs, query strings or credentials.
+const pageRequests = new WeakMap();
+const hostLedgers = new WeakMap();
+const pageIds = new WeakMap();
+const snapshotStates = new WeakMap();
+const documentResponses = new WeakMap();
+const navigationAliases = new WeakMap();
+
+function navigationKey(raw) {
+  try {
+    const url = new URL(raw);
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    return url.origin + pathname + url.search;
+  } catch { return ''; }
+}
+const requestLedgers = new WeakMap();
+const HOST_LEDGER_LIMIT = 24;
+const HOST_LEDGER_AGE_MS = 10 * 60 * 1000;
+function recordHost(p, host, kind, outcome, ledger = hostLedgers.get(p)) {
+  host = normalizeHost(host);
+  if (!host || !ledger || ledger !== hostLedgers.get(p)) return;
+  const now = Date.now();
+  for (const [key, entries] of ledger) {
+    for (const [result, entry] of entries) if (now - entry.lastSeen > HOST_LEDGER_AGE_MS) entries.delete(result);
+    if (!entries.size) ledger.delete(key);
+  }
+  let entries = ledger.get(host);
+  if (!entries) {
+    if (ledger.size >= HOST_LEDGER_LIMIT) ledger.delete(ledger.keys().next().value);
+    entries = new Map();
+  } else ledger.delete(host);
+  ledger.set(host, entries);
+  const entry = entries.get(outcome);
+  entries.set(outcome, { kind, count: (entry?.count || 0) + 1, lastSeen: now });
+}
+function hostHistory(p) {
+  const now = Date.now();
+  return [...(hostLedgers.get(p) || [])].flatMap(([host, entries]) =>
+    [...entries].filter(([, entry]) => now - entry.lastSeen <= HOST_LEDGER_AGE_MS)
+      .map(([outcome, entry]) => ({ host, kind: entry.kind, outcome, count: entry.count, lastSeenMs: now - entry.lastSeen })));
+}
+// Live requests are kept separately from the bounded failure ledger. Parked
+// requests must not be mistaken for network activity that can drain unaided.
+const liveRequests = new WeakMap();
+function recordRequest(p, kind, host, type, reason) {
+  const entries = pageRequests.get(p);
+  if (!entries || !host) return;
+  const existing = entries.find((e) => e.kind === kind && e.host === host && e.type === type && e.reason === reason);
+  if (existing) existing.count++;
+  else {
+    if (entries.length >= 50) entries.shift();
+    entries.push({ kind, host, type, reason, count: 1 });
+  }
+}
+
 /** Allowlist route handler shared by launch mode (context) and CDP mode (page). */
 async function guardRoute(route) {
   const req = route.request();
@@ -379,24 +469,38 @@ async function guardRoute(route) {
     route.continue().catch(() => {});
     return;
   }
-  const decision = await ensureHostAllowed(u.hostname, req.isNavigationRequest() ? 'navigation' : req.resourceType());
+  let requests, owner;
+  try { owner = req.frame().page(); requests = liveRequests.get(owner); } catch { /* frame may be unavailable */ }
+  const parked = !hostDenied(u.hostname) && !hostAllowed(u.hostname) && !sessionDenied.has(normalizeHost(u.hostname));
+  if (parked && requests) requests.set(req, { host: normalizeHost(u.hostname), parked: true });
+  let decision;
+  try {
+    decision = await ensureHostAllowed(u.hostname, req.isNavigationRequest() ? 'navigation' : req.resourceType());
+  } finally {
+    if (parked && requests?.has(req)) requests.set(req, { host: normalizeHost(u.hostname), parked: false });
+  }
+  if (owner) recordHost(owner, u.hostname, req.isNavigationRequest() ? 'navigation' : req.resourceType(), decision, requestLedgers.get(req));
   if (decision === 'allowed') {
     await route.continue().catch(() => {});
     return;
   }
   lastBlockedHost = u.hostname;
   lastApprovalTimedOut = decision === 'timeout';
+  try { recordRequest(req.frame().page(), 'blocked', u.hostname, req.resourceType(), decision); } catch { /* frame may be unavailable */ }
   await route.abort('blockedbyclient').catch(() => {});
 }
 
-async function guardWebSocket(ws) {
+async function guardWebSocket(ws, owner) {
   let host = '';
   try {
     host = new URL(ws.url()).hostname;
   } catch {
     /* ignore */
   }
-  if (host && (await ensureHostAllowed(host, 'websocket')) === 'allowed') ws.connectToServer();
+  const ledger = owner && hostLedgers.get(owner);
+  const decision = host ? await ensureHostAllowed(host, 'websocket') : 'denied';
+  if (owner && ledger) recordHost(owner, host, 'websocket', decision, ledger);
+  if (decision === 'allowed') ws.connectToServer();
   else ws.close().catch(() => {});
 }
 
@@ -459,6 +563,41 @@ async function attachOverCdp() {
 }
 
 function wirePage(p) {
+  pageIds.set(p, randomUUID());
+  pageRequests.set(p, []);
+  hostLedgers.set(p, new Map());
+  const requests = new Map();
+  liveRequests.set(p, requests);
+  p.on('request', (req) => {
+    requestLedgers.set(req, hostLedgers.get(p));
+    try {
+      const u = new URL(req.url());
+      if (u.protocol === 'http:' || u.protocol === 'https:') requests.set(req, { host: normalizeHost(u.hostname), parked: false });
+    } catch { /* invalid URL */ }
+  });
+  p.on('requestfinished', (req) => requests.delete(req));
+  p.on('requestfailed', (req) => {
+    requests.delete(req);
+    try {
+      const host = new URL(req.url()).hostname;
+      const reason = (req.failure()?.errorText || '').match(/(?:net::)?ERR_[A-Z_]+/)?.[0] || 'request failed';
+      recordRequest(p, 'failed', host, req.resourceType(), reason);
+      recordHost(p, host, req.resourceType(), 'failed', requestLedgers.get(req));
+    } catch { /* invalid URL */ }
+  });
+  p.on('response', (response) => {
+    const request = response.request();
+    if (request.isNavigationRequest() && request.frame() === p.mainFrame()) {
+      documentResponses.set(p, { url: navigationKey(response.url()), status: response.status() });
+    }
+    if (response.status() < 400) return;
+    try {
+      const req = response.request();
+      const host = new URL(response.url()).hostname;
+      recordRequest(p, 'http', host, req.resourceType(), `HTTP ${response.status()}`);
+      recordHost(p, host, req.resourceType(), 'http', requestLedgers.get(req));
+    } catch { /* invalid URL */ }
+  });
   p.setDefaultTimeout(ACTION_TIMEOUT_MS);
   p.setDefaultNavigationTimeout(NAV_TIMEOUT_MS);
   p.on('dialog', (d) => {
@@ -485,7 +624,7 @@ function adoptCdpPage(p) {
   }
   if (typeof p.routeWebSocket === 'function') {
     try {
-      p.routeWebSocket('**/*', guardWebSocket).catch(() => {});
+      p.routeWebSocket('**/*', (ws) => guardWebSocket(ws, p)).catch(() => {});
     } catch {
       /* best effort — host checks still run after every navigation/action */
     }
@@ -581,7 +720,7 @@ async function ensurePage() {
     });
     await context.route('**/*', guardRoute);
     if (typeof context.routeWebSocket === 'function') {
-      await context.routeWebSocket('**/*', guardWebSocket);
+      await context.routeWebSocket('**/*', (ws) => guardWebSocket(ws, context?.pages().length === 1 ? context.pages()[0] : null));
     }
     context.on('page', (p) => {
       if (p === page) return;
@@ -612,6 +751,7 @@ async function closeBrowser() {
 }
 
 async function settle(p, opts = {}) {
+  const started = Date.now();
   if (opts.cdpHistory) {
     // Over CDP, history traversals (goBack) don't deliver Playwright lifecycle
     // events to the client, so poll the page's own readyState instead.
@@ -624,12 +764,24 @@ async function settle(p, opts = {}) {
       }
       await p.waitForTimeout(120).catch(() => {});
     }
-    await p.waitForTimeout(200).catch(() => {});
-    return;
+  } else {
+    await p.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
   }
-  await p.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
-  await p.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {});
-  await p.waitForTimeout(200).catch(() => {});
+  // A quiet DOM is only a heuristic: an asynchronous API may still be pending.
+  // Do not wait for networkidle, which never arrives on many live applications.
+  const reason = await p.evaluate(() => new Promise((resolve) => {
+    let quiet;
+    const started = Date.now();
+    const observer = new MutationObserver(() => {
+      clearTimeout(quiet);
+      quiet = setTimeout(done, Math.max(700, 2000 - (Date.now() - started)));
+    });
+    const cap = setTimeout(() => done('cap'), 8000);
+    function done(reason = 'quiet') { clearTimeout(quiet); clearTimeout(cap); observer.disconnect(); resolve(reason); }
+    observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    quiet = setTimeout(done, 2000);
+  })).catch(() => 'cap');
+  return { reason, elapsedMs: Date.now() - started };
 }
 
 /* ------------------------------------------------------------------ */
@@ -669,7 +821,7 @@ function snapshotInPage(args) {
   const isSensitiveField = (el) => {
     const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
     if (
-      /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|cc-name|cc-type)(\s|$)/.test(
+      /(^|\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\s|$)/.test(
         ac,
       )
     ) {
@@ -776,6 +928,10 @@ function snapshotInPage(args) {
     '[role="switch"]',
   ].join(', ');
 
+  const selectorCounts = INTERACTIVE_SEL.split(', ').map((selector) => {
+    const matches = [...doc.querySelectorAll(selector)];
+    return { selector, matched: matches.length, visible: matches.filter((el) => roleFor(el) && isVisible(el)).length };
+  });
   const seen = new Set();
   const interactive = [];
   for (const el of doc.querySelectorAll(INTERACTIVE_SEL)) {
@@ -792,12 +948,18 @@ function snapshotInPage(args) {
     headings.push(el);
   }
 
-  const chosen = [...interactive.slice(0, maxInteractive), ...headings.slice(0, maxHeadings)];
-  chosen.sort((a, b) => {
-    if (a === b) return 0;
-    const pos = a.compareDocumentPosition(b);
-    return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
-  });
+  const dialogs = [...doc.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(isVisible);
+  const dialog = dialogs.at(-1) || null;
+  const priority = (el) => {
+    if (dialog?.contains(el)) return 0;
+    const r = el.getBoundingClientRect();
+    return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth ? 1 : 2;
+  };
+  const ordered = [...interactive].sort((a, b) => priority(a) - priority(b));
+  const chosenInteractive = ordered.slice(0, maxInteractive);
+  const chosen = [...chosenInteractive, ...headings.sort((a, b) => priority(a) - priority(b)).slice(0, maxHeadings)];
+  const refs = new Map();
+  const fingerprint = (el) => JSON.stringify([el.tagName, el.getAttribute('role'), el.getAttribute('type'), el.getAttribute('name'), el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('href'), el.getAttribute('autocomplete'), el.innerText?.slice(0, 200), !!dialog?.contains(el), el.closest('a[href]')?.getAttribute('href'), el.closest('form')?.getAttribute('action')]);
 
   const lines = [];
   let n = 0;
@@ -813,6 +975,8 @@ function snapshotInPage(args) {
     const tag = el.tagName.toLowerCase();
     const name = clip(accessibleName(el), 90);
     const bits = [`[${ref}] ${role}${name ? ' ' + JSON.stringify(name) : ''}`];
+    if (dialog) bits.push(dialog.contains(el) ? '(in dialog)' : '(behind dialog)');
+    refs.set(ref, { el, fingerprint: fingerprint(el) });
     const t = tag === 'input' ? inputType(el) : '';
     if (tag === 'a') {
       try {
@@ -863,45 +1027,137 @@ function snapshotInPage(args) {
   }
   if (text.length > maxText) text = text.slice(0, maxText) + '\n…[truncated]';
 
+  window.__ultronSnapshotRefs = refs;
+  window.__ultronObserver?.disconnect();
+  window.__ultronMutations = 0;
+  window.__ultronObserver = new MutationObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.type === 'attributes' && entry.attributeName === 'data-ultron-ref') continue;
+      if (entry.type !== 'childList') { window.__ultronMutations++; continue; }
+      for (const node of [...entry.addedNodes, ...entry.removedNodes]) {
+        window.__ultronMutations += 1 + (node.nodeType === Node.ELEMENT_NODE ? Math.min(50, node.querySelectorAll('*').length) : 0);
+      }
+    }
+  });
+  window.__ultronObserver.observe(doc, { subtree: true, childList: true, attributes: true, characterData: true });
+
   return {
     url: location.href,
     title: clip(norm(doc.title), 200),
-    snapshot: lines.length ? lines.join('\n') : '(no interactive elements found)',
+    snapshot: (lines.length ? lines.join('\n') : '(no interactive elements found)') + `\nShowing ${chosenInteractive.length} of ${interactive.length} interactive elements.`,
     interactiveCount: n,
+    interactiveFound: interactive.length,
+    interactiveShown: chosenInteractive.length,
+    dialogCount: dialogs.length,
+    // Normalized content density is a heuristic, not a page-readiness guarantee.
+    contentRatio: Math.min(1, (text.trim().length + interactive.length * 40) / 200),
+    selectorCounts,
     text,
   };
 }
 
 async function collectBundle(p, opts = {}) {
-  await settle(p, opts);
-  let data;
-  try {
-    data = await p.evaluate(snapshotInPage, {
-      maxInteractive: MAX_INTERACTIVE,
-      maxHeadings: MAX_HEADINGS,
-      maxText: MAX_TEXT_CHARS,
-    });
-  } catch (err) {
-    data = {
-      url: p.url(),
-      title: '',
-      snapshot: '(could not read page: ' + firstLine(err) + ')',
-      interactiveCount: 0,
-      text: '',
-    };
+  const settling = await settle(p, opts);
+  const active = () => [...(liveRequests.get(p) || [])].filter(([req, r]) =>
+    !r.parked && hostAllowed(r.host) && req.resourceType() !== 'eventsource');
+  // Never wait for prompts or streaming connections. Cap this independent of
+  // DOM quietness; the content-based retry below is the primary fallback.
+  if (active().length) {
+    const deadline = Date.now() + 3000;
+    while (active().length && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(150, deadline - Date.now())));
+    }
+    if (active().length) settling.reason = 'cap';
   }
+  const snapshot = async () => {
+    try {
+      return await p.evaluate(snapshotInPage, {
+        maxInteractive: MAX_INTERACTIVE,
+        maxHeadings: MAX_HEADINGS,
+        maxText: MAX_TEXT_CHARS,
+      });
+    } catch (err) {
+      return { url: p.url(), title: '', snapshot: '(could not read page: ' + firstLine(err) + ')', interactiveCount: 0, text: '', contentRatio: 0 };
+    }
+  };
+  let data = await snapshot();
+  let autoRetried = false;
+  if (active().length && data.contentRatio < 0.2 && !data.snapshot.startsWith('(could not read page:')) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    data = await snapshot();
+    autoRetried = true;
+  }
+  const live = [...(liveRequests.get(p)?.values() || [])];
+  const waitingOnHosts = [...new Set(live.filter((r) => r.parked && pendingHosts.has(r.host)).map((r) => r.host))];
   let screenshot = '';
+  let screenshotError = '';
+  // Background CDP tabs may throttle animation frames, so never wait forever.
+  let paintTimer;
+  await Promise.race([
+    p.evaluate(() => new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    })).catch(() => {}),
+    new Promise((resolve) => { paintTimer = setTimeout(resolve, 500); }),
+  ]);
+  clearTimeout(paintTimer);
   try {
-    const shot = await p.screenshot({ type: 'jpeg', quality: SCREENSHOT_QUALITY, timeout: 8000 });
+    let shot;
+    let retried = false;
+    try {
+      shot = await p.screenshot({ type: 'jpeg', quality: SCREENSHOT_QUALITY, timeout: 8000 });
+    } catch (err) {
+      if (!CDP_MODE || !managedPages.has(p)) throw err;
+      await p.bringToFront();
+      retried = true;
+      shot = await p.screenshot({ type: 'jpeg', quality: SCREENSHOT_QUALITY, timeout: 8000 });
+    }
+    if (!retried && CDP_MODE && managedPages.has(p) && shot.length < 1000) {
+      await p.bringToFront();
+      shot = await p.screenshot({ type: 'jpeg', quality: SCREENSHOT_QUALITY, timeout: 8000 });
+    }
     screenshot = 'data:image/jpeg;base64,' + Buffer.from(shot).toString('base64');
-  } catch {
-    /* screenshot is best-effort */
+  } catch (err) {
+    screenshotError = firstLine(err);
   }
+  // A popup's first response can precede its Playwright page event. Navigation
+  // timing supplies a same-document fallback without issuing another request.
+  const timing = await p.evaluate(() => {
+    const entry = performance.getEntriesByType('navigation')[0];
+    return entry ? { url: entry.name, status: entry.responseStatus } : null;
+  }).catch(() => null);
+  const response = documentResponses.get(p);
+  const status = response?.url === navigationKey(p.url()) ? response.status
+    : timing?.status > 0 && navigationKey(timing.url) === navigationKey(p.url()) ? timing.status : null;
+  const navSeq = `${pageIds.get(p)}:${await p.evaluate(() => performance.timeOrigin).catch(() => 0)}`;
+  const snapshotText = typeof data.snapshot === 'string' ? data.snapshot : '';
+  const snapshotId = randomUUID();
+  snapshotStates.set(p, { at: Date.now(), navSeq, snapshot: snapshotText, snapshotId });
   return {
     url: typeof data.url === 'string' ? data.url : p.url(),
     title: typeof data.title === 'string' ? data.title : '',
-    snapshot: typeof data.snapshot === 'string' ? data.snapshot : '',
+    navSeq,
+    snapshotId,
+    httpStatus: status,
+    softNotFound: /^(?:404(?:\s*[-:|]\s*|\s+))?(?:(?:page\s+)?not found|this page could not be found)[.!]?$/i.test(String(data.title || '').trim()) || /^404\s*[-:|]?\s*(?:(?:page\s+)?not found|this page could not be found)[.!]?$/i.test(String(data.text || '').trim()),
+    snapshot: snapshotText,
     interactiveCount: typeof data.interactiveCount === 'number' ? data.interactiveCount : 0,
+    interactiveFound: data.interactiveFound ?? 0,
+    interactiveShown: data.interactiveShown ?? 0,
+    diagnostics: {
+      requests: [...(pageRequests.get(p) || [])],
+      hosts: hostHistory(p),
+      selectors: Array.isArray(data.selectorCounts) ? data.selectorCounts : [],
+      dialogs: data.dialogCount ?? 0,
+      interactiveFound: data.interactiveFound ?? 0,
+      interactiveShown: data.interactiveShown ?? 0,
+      pendingHosts: [...pendingHosts.values()].map(({ host, kind, count }) => ({ host, kind, count })),
+      settled: waitingOnHosts.length ? 'pending-hosts' : settling.reason,
+      settleElapsedMs: settling.elapsedMs,
+      inFlight: live.filter((r) => !r.parked).length,
+      waitingOnHosts,
+      autoRetried,
+      ...(screenshotError ? { screenshotError } : {}),
+    },
     text: typeof data.text === 'string' ? data.text : '',
     screenshot,
   };
@@ -1048,7 +1304,20 @@ async function handleBrowse(req, res) {
         },
       };
     }
-    if (targetUrl) {
+    if (!targetUrl && body.refresh === true && p.url() && p.url() !== 'about:blank') {
+      const checked = validateUrl(p.url());
+      if (checked.error) return { status: 403, payload: { ok: false, error: checked.error, code: checked.code || 'BAD_URL' } };
+      const decision = await ensureHostAllowed(checked.host, 'navigation');
+      if (decision !== 'allowed') return { status: 403, payload: { ok: false, code: decision === 'timeout' ? 'APPROVAL_TIMEOUT' : 'DOMAIN_NOT_ALLOWED', error: `Access to ${checked.host} was not approved.` } };
+      targetUrl = checked.url;
+    }
+    const currentKey = navigationKey(p.url());
+    const targetKey = navigationKey(targetUrl);
+    const aliases = navigationAliases.get(p);
+    const samePage = targetKey && (targetKey === currentKey || (aliases?.get(targetKey) === currentKey && currentKey));
+    if (targetUrl && (!samePage || body.refresh === true)) {
+      pageRequests.set(p, []);
+      hostLedgers.set(p, new Map());
       try {
         await p.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
       } catch (err) {
@@ -1076,13 +1345,61 @@ async function handleBrowse(req, res) {
           payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: `Page landed on a non-allowlisted domain: ${finalHost}` },
         };
       }
+      const finalKey = navigationKey(p.url());
+      if (finalKey) {
+        const known = aliases || new Map();
+        known.set(targetKey, finalKey);
+        known.set(finalKey, finalKey);
+        navigationAliases.set(p, known);
+      }
     } else if (!p.url() || p.url() === 'about:blank') {
-      return { status: 400, payload: { ok: false, error: 'No page is open yet. Provide a url to browse.' } };
+      return { status: 400, payload: { ok: false, code: 'NO_PAGE', error: 'No page is open yet. Provide a url to browse.' } };
     }
     const bundle = await collectBundle(p);
     return { status: 200, payload: { ok: true, ...bundle } };
   });
   if (result.payload.ok) log(`browse -> ${result.payload.url} (${result.payload.title || 'untitled'})`);
+  sendJson(res, result.status, result.payload);
+}
+
+// Find a unique visible text match without clicking it. The returned ref still
+// goes through the normal approval and server-side click guard.
+async function handleFind(req, res) {
+  const body = await readJson(req, res);
+  if (!body) return;
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text || text.length > 120) return sendJson(res, 400, { ok: false, error: 'Provide visible text (1–120 characters).' });
+  const result = await runExclusive(async () => {
+    if (!page || page.isClosed()) return { status: 409, payload: { ok: false, error: 'No page is open.' } };
+    const p = page;
+    if (typeof body.expectedUrl !== 'string' || p.url() !== body.expectedUrl) return { status: 409, payload: { ok: false, error: 'The page changed. Read it again before finding a control.' } };
+    const matches = p.getByText(text, { exact: true });
+    const count = await matches.count();
+    if (count > 100) return { status: 422, payload: { ok: false, error: 'Too many matches; use more specific text.' } };
+    const visible = [];
+    for (let i = 0; i < count; i++) {
+      const match = matches.nth(i);
+      if (await match.isVisible() && await match.evaluate((el) => Number(getComputedStyle(el).opacity) > 0 && !el.closest('[aria-hidden="true"]'))) visible.push(match);
+    }
+    if (visible.length !== 1) return { status: 422, payload: { ok: false, error: visible.length ? 'Text is ambiguous; use more specific text.' : 'Visible text was not found. The page or snapshot may be incomplete.' } };
+    const protectedForm = await visible[0].evaluate((el) => {
+      let node = el;
+      while (node) {
+        if (node.tagName === 'FORM' && [...node.querySelectorAll('input,select,textarea')].some((field) => /password|passwd|passcode|\bpwd\b|one-time-code|cc-|cvv|cvc|card.number|credit.card|debit.card|routing.number|account.number|iban|sort.code/i.test([field.getAttribute('type'), field.getAttribute('autocomplete'), field.getAttribute('name'), field.id, field.getAttribute('placeholder'), field.getAttribute('aria-label')].join(' ')))) return true;
+        node = node.parentElement || node.getRootNode()?.host;
+      }
+      return false;
+    });
+    if (protectedForm) return { status: 403, payload: { ok: false, code: 'BLOCKED', error: 'Text fallback cannot target controls inside password or payment forms.' } };
+    await p.locator('[data-ultron-ref="e9999"]').evaluateAll((els) => els.forEach((el) => el.removeAttribute('data-ultron-ref')));
+    await visible[0].evaluate((el) => {
+      el.setAttribute('data-ultron-ref', 'e9999');
+      const dialog = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter((d) => { const r = d.getBoundingClientRect(); const s = getComputedStyle(d); return r.width >= 1 && r.height >= 1 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0; }).at(-1);
+      const fingerprint = JSON.stringify([el.tagName, el.getAttribute('role'), el.getAttribute('type'), el.getAttribute('name'), el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('href'), el.getAttribute('autocomplete'), el.innerText?.slice(0, 200), !!dialog?.contains(el), el.closest('a[href]')?.getAttribute('href'), el.closest('form')?.getAttribute('action')]);
+      window.__ultronSnapshotRefs?.set('e9999', { el, fingerprint });
+    });
+    return { status: 200, payload: { ok: true, ref: 'e9999', text, url: p.url() } };
+  });
   sendJson(res, result.status, result.payload);
 }
 
@@ -1122,7 +1439,7 @@ async function handleAct(req, res) {
       return { status: 409, payload: { ok: false, error: 'No page is open yet. Browse a URL first.' } };
     }
     const p = page;
-    if (op !== 'back' && typeof body.expectedUrl === 'string' && p.url() !== body.expectedUrl) {
+    if (op !== 'back' && typeof body.expectedNav !== 'string' && typeof body.expectedUrl === 'string' && p.url() !== body.expectedUrl) {
       return { status: 409, payload: { ok: false, error: 'The page changed since the last snapshot. Read the current page and request approval again if needed.' } };
     }
     const blocked = (reason) => ({
@@ -1159,6 +1476,53 @@ async function handleAct(req, res) {
       return { status: 200, payload: { ok: true, action: 'back', summary: moved ? 'went back' : 'no previous page', ...bundle } };
     }
 
+    if (typeof body.expectedNav === 'string') {
+      const state = snapshotStates.get(p);
+      const currentNav = `${pageIds.get(p)}:${await p.evaluate(() => performance.timeOrigin).catch(() => 0)}`;
+      if (!state || body.expectedNav !== currentNav || state.navSeq !== currentNav || body.expectedSnapshot !== state.snapshotId) {
+        return { status: 409, payload: { ok: false, code: 'STALE_PAGE', error: 'The page or snapshot changed. Read the current page and request approval again.' } };
+      }
+      const saved = await p.evaluateHandle((id) => window.__ultronSnapshotRefs?.get(id)?.el || null, ref);
+      const element = saved.asElement();
+      const originalFingerprint = await p.evaluate((id) => window.__ultronSnapshotRefs?.get(id)?.fingerprint || '', ref);
+      const mutationCount = await p.evaluate(() => window.__ultronMutations || 0);
+      const needsRefresh = Date.now() - state.at > 2000 || mutationCount >= 10 || (typeof body.expectedUrl === 'string' && body.expectedUrl !== p.url());
+      if (!element || !originalFingerprint) {
+        await saved.dispose();
+        return { status: 409, payload: { ok: false, code: 'STALE_PAGE', error: 'The approved control is no longer available. Read the page again.' } };
+      }
+      if (needsRefresh) {
+        const fresh = await collectBundle(p);
+        let newRef = await element.evaluate((el) => el.isConnected ? el.getAttribute('data-ultron-ref') : null).catch(() => null);
+        if (!newRef && ref === 'e9999') {
+          newRef = await element.evaluate((el) => {
+            if (!el.isConnected) return null;
+            const dialog = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter((d) => { const r = d.getBoundingClientRect(); const s = getComputedStyle(d); return r.width >= 1 && r.height >= 1 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0; }).at(-1);
+            const fingerprint = JSON.stringify([el.tagName, el.getAttribute('role'), el.getAttribute('type'), el.getAttribute('name'), el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('href'), el.getAttribute('autocomplete'), el.innerText?.slice(0, 200), !!dialog?.contains(el), el.closest('a[href]')?.getAttribute('href'), el.closest('form')?.getAttribute('action')]);
+            el.setAttribute('data-ultron-ref', 'e9999');
+            window.__ultronSnapshotRefs?.set('e9999', { el, fingerprint });
+            return 'e9999';
+          }).catch(() => null);
+        }
+        const newFingerprint = newRef ? await p.evaluate((id) => window.__ultronSnapshotRefs?.get(id)?.fingerprint || '', newRef) : '';
+        const lines = (snapshot) => new Set(snapshot.split('\n').map((line) => line.replace(/^\[e\d+\]\s*/, '').replace(/ value="[^"]*"| \(empty\)/g, '')).filter(Boolean));
+        const before = lines(state.snapshot), after = lines(fresh.snapshot);
+        const overlap = [...before].filter((line) => after.has(line)).length;
+        const substantial = Math.max(before.size, after.size) > 0 && overlap / Math.max(before.size, after.size) < 0.7;
+        await saved.dispose();
+        if (fresh.navSeq !== currentNav || !newRef || newFingerprint !== originalFingerprint || substantial) {
+          return { status: 409, payload: { ok: false, code: 'STALE_PAGE', error: 'The page or approved control changed. Review the refreshed snapshot and request approval again.', freshPage: fresh } };
+        }
+        ref = newRef;
+      } else {
+        const valid = await element.evaluate((el, { id, expected }) => {
+          const dialog = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter((d) => { const r = d.getBoundingClientRect(); const s = getComputedStyle(d); return r.width >= 1 && r.height >= 1 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0; }).at(-1);
+          return el.isConnected && el.getAttribute('data-ultron-ref') === id && expected === JSON.stringify([el.tagName, el.getAttribute('role'), el.getAttribute('type'), el.getAttribute('name'), el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('href'), el.getAttribute('autocomplete'), el.innerText?.slice(0, 200), !!dialog?.contains(el), el.closest('a[href]')?.getAttribute('href'), el.closest('form')?.getAttribute('action')]);
+        }, { id: ref, expected: originalFingerprint }).catch(() => false);
+        await saved.dispose();
+        if (!valid) return { status: 409, payload: { ok: false, code: 'STALE_PAGE', error: 'The approved control changed. Read the page again.' } };
+      }
+    }
     const loc = p.locator(`[data-ultron-ref="${ref}"]`).first();
     if ((await loc.count()) === 0) {
       return {
@@ -1171,17 +1535,22 @@ async function handleAct(req, res) {
     }
 
     if (op === 'click') {
+      const beforeUrl = p.url();
       const info = await loc.evaluate((el) => {
         const norm = (s) =>
           String(s == null ? '' : s)
             .replace(/\s+/g, ' ')
             .trim();
-        const a = el.closest('a[href]');
+        const ancestors = []; let node = el;
+        while (node && ancestors.length < 20) { ancestors.push(node); node = node.parentElement || node.getRootNode()?.host; }
+        const a = ancestors.find((item) => item.matches('a[href]'));
+        const sensitiveForm = ancestors.some((item) => item.tagName === 'FORM' && [...item.querySelectorAll('input,select,textarea')].some((field) => /password|passwd|passcode|\bpwd\b|one-time-code|cc-|cvv|cvc|card.number|credit.card|debit.card|routing.number|account.number|iban|sort.code/i.test([field.getAttribute('type'), field.getAttribute('autocomplete'), field.getAttribute('name'), field.id, field.getAttribute('placeholder'), field.getAttribute('aria-label')].join(' '))));
         const img = el.querySelector ? el.querySelector('img[alt]') : null;
         const tag = el.tagName.toLowerCase();
         return {
           label: norm(
             [
+              ...ancestors.slice(0, 8).flatMap((item) => [item.getAttribute('aria-label'), item.getAttribute('title')]),
               el.getAttribute('aria-label'),
               el.innerText,
               img ? img.getAttribute('alt') : '',
@@ -1195,6 +1564,7 @@ async function handleAct(req, res) {
           ).slice(0, 240),
           href: a ? a.href : '',
           download: a ? a.getAttribute('download') || '' : '',
+          sensitiveForm,
         };
       });
       const reason = guardClick(info);
@@ -1202,19 +1572,34 @@ async function handleAct(req, res) {
         log(`blocked click ${ref}: ${reason}`);
         return blocked(reason);
       }
+      if (ref === 'e9999' && info.sensitiveForm) return blocked('Text fallback cannot click controls inside password or payment forms.');
+      const popupPromise = p.waitForEvent('popup', { timeout: 1200 }).catch(() => null);
       try {
         await loc.click({ timeout: ACTION_TIMEOUT_MS });
       } catch (err) {
         return { status: 422, payload: { ok: false, code: lastApprovalTimedOut ? 'APPROVAL_TIMEOUT' : undefined, error: lastApprovalTimedOut ? `Approval timed out for ${lastBlockedHost}.` : `Could not click ${ref}: ${firstLine(err)}` } };
       }
+      const popup = await popupPromise;
+      if (popup && !popup.isClosed()) {
+        if (CDP_MODE && !managedPages.has(popup)) adoptCdpPage(popup);
+        page = popup;
+        await popup.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+      }
       await syncPopupPages();
-      const active = page && !page.isClosed() ? page : p;
+      let active = page && !page.isClosed() ? page : p;
       const finalUrl = active.url();
       if (finalUrl && finalUrl !== 'about:blank' && !hostAllowed(new URL(finalUrl).hostname)) {
         return { status: 403, payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: 'Click led to a non-allowlisted domain.' } };
       }
-      const bundle = await collectBundle(active);
-      return { status: 200, payload: { ok: true, action: 'click', summary: `clicked ${ref}`, ...bundle } };
+      let bundle = await collectBundle(active);
+      await syncPopupPages();
+      if (page && !page.isClosed() && page !== active) {
+        active = page;
+        if (active.url() !== 'about:blank' && !hostAllowed(new URL(active.url()).hostname)) return { status: 403, payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: 'Click led to a non-allowlisted domain.' } };
+        bundle = await collectBundle(active);
+      }
+      if (bundle.url && bundle.url !== 'about:blank' && !hostAllowed(new URL(bundle.url).hostname)) return { status: 403, payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: 'Click led to a non-allowlisted domain.' } };
+      return { status: 200, payload: { ok: true, action: 'click', summary: `clicked ${ref}${active !== p ? '; opened a new tab' : bundle.url !== beforeUrl ? '; URL changed' : '; no URL change detected'}`, ...bundle } };
     }
 
     if (op === 'type') {
@@ -1261,13 +1646,50 @@ async function handleAct(req, res) {
       if (info.disabled || info.readOnly) {
         return { status: 422, payload: { ok: false, error: `Element ${ref} is disabled or read-only.` } };
       }
-      try {
-        await loc.fill(text, { timeout: ACTION_TIMEOUT_MS });
-      } catch (err) {
-        return { status: 422, payload: { ok: false, error: `Could not type into ${ref}: ${firstLine(err)}` } };
+      const readValue = () => loc.evaluate((el) => el.isContentEditable ? el.innerText : el.value);
+      const submitState = () => loc.evaluate((el) => {
+        const form = el.form || el.closest('form');
+        if (!form) return null;
+        return [...form.querySelectorAll('button:not([type]), button[type="submit"], input[type="submit"]')].map((button) => !button.disabled && button.getAttribute('aria-disabled') !== 'true');
+      }).catch(() => null);
+      const beforeSubmit = await submitState();
+      let method = 'fill';
+      let fillError = '';
+      try { await loc.fill(text, { timeout: ACTION_TIMEOUT_MS }); } catch (err) { fillError = firstLine(err); }
+      await p.waitForTimeout(250);
+      let actual = await readValue().catch(() => null);
+      if (actual !== text) {
+        if (info.tag === 'input' && !['text', 'search', 'email', 'url', 'tel'].includes(info.type)) {
+          return { status: 422, payload: { ok: false, error: `Could not verify the value in ${ref}${fillError ? `: ${fillError}` : '.'} Keyboard fallback is not supported for this field type.` } };
+        }
+        try {
+          await loc.click({ timeout: ACTION_TIMEOUT_MS });
+          const focusSafe = () => loc.evaluate((el) => {
+            const root = el.getRootNode();
+            const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            const hint = [el.getAttribute('type'), el.getAttribute('name'), el.id, el.getAttribute('placeholder'), el.getAttribute('aria-label'), ac].join(' ');
+            return root.activeElement === el && !/password|passwd|passcode|\bpwd\b|one-time-code|(?:^|\s)cc-[a-z-]+|cvv|cvc|security.code|card.number|credit.card|debit.card|routing.number|account.number|iban|sort.code/i.test(hint);
+          }).catch(() => false);
+          if (!await focusSafe()) return blocked('Keyboard fallback refused: the approved field is not focused or is protected.');
+          await p.keyboard.press('ControlOrMeta+A');
+          if (!await focusSafe()) return blocked('Keyboard fallback stopped because focus changed.');
+          await p.keyboard.press('Backspace');
+          for (const character of text) {
+            if (!await focusSafe()) return blocked('Keyboard fallback stopped because focus changed.');
+            await p.keyboard.type(character);
+          }
+          await p.waitForTimeout(250);
+          actual = await readValue();
+          method = 'keystrokes';
+        } catch (err) {
+          return { status: 422, payload: { ok: false, error: `Could not type into ${ref}: ${firstLine(err)}` } };
+        }
       }
+      if (actual !== text) return { status: 422, payload: { ok: false, error: `Could not verify the entered value in ${ref}; the field may transform or reject input.` } };
+      const afterSubmit = await submitState();
       const bundle = await collectBundle(p);
-      return { status: 200, payload: { ok: true, action: 'type', summary: `typed into ${ref}`, ...bundle } };
+      log(`typed into ${ref} using ${method}`);
+      return { status: 200, payload: { ok: true, action: 'type', summary: `typed into ${ref} using ${method}; DOM value verified (application state not independently verified)`, typingMethod: method, submitState: { before: beforeSubmit, after: afterSubmit }, ...bundle } };
     }
 
     // op === 'submit'
@@ -1325,6 +1747,8 @@ async function handleAct(req, res) {
     if (!info.hasForm) {
       return { status: 422, payload: { ok: false, error: `Element ${ref} is not inside a form.` } };
     }
+    const beforeUrl = p.url();
+    const popupPromise = p.waitForEvent('popup', { timeout: 1200 }).catch(() => null);
     try {
       await loc.evaluate((el) => {
         const f = el.form || el.closest('form');
@@ -1339,15 +1763,28 @@ async function handleAct(req, res) {
         return { status: 422, payload: { ok: false, error: `Could not submit the form: ${msg}` } };
       }
     }
+    const popup = await popupPromise;
+    if (popup && !popup.isClosed()) {
+      if (CDP_MODE && !managedPages.has(popup)) adoptCdpPage(popup);
+      page = popup;
+      await popup.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+    }
     await p.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
     await syncPopupPages();
-    const active = page && !page.isClosed() ? page : p;
+    let active = page && !page.isClosed() ? page : p;
     const finalUrl = active.url();
     if (finalUrl && finalUrl !== 'about:blank' && !hostAllowed(new URL(finalUrl).hostname)) {
       return { status: 403, payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: 'Form submission led to a non-allowlisted domain.' } };
     }
-    const bundle = await collectBundle(active);
-    return { status: 200, payload: { ok: true, action: 'submit', summary: `submitted form via ${ref}`, ...bundle } };
+    let bundle = await collectBundle(active);
+    await syncPopupPages();
+    if (page && !page.isClosed() && page !== active) {
+      active = page;
+      if (active.url() !== 'about:blank' && !hostAllowed(new URL(active.url()).hostname)) return { status: 403, payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: 'Form submission led to a non-allowlisted domain.' } };
+      bundle = await collectBundle(active);
+    }
+    if (bundle.url && bundle.url !== 'about:blank' && !hostAllowed(new URL(bundle.url).hostname)) return { status: 403, payload: { ok: false, code: 'DOMAIN_NOT_ALLOWED', error: 'Form submission led to a non-allowlisted domain.' } };
+    return { status: 200, payload: { ok: true, action: 'submit', summary: `submitted form via ${ref}${active !== p ? '; opened a new tab' : bundle.url !== beforeUrl ? '; URL changed' : '; no URL change detected'}`, ...bundle } };
   });
   if (result.payload.ok) log(`act ${op} ${ref || ''} -> ${result.payload.url}`);
   else log(`act ${op} ${ref || ''} failed: ${result.payload.error}`);
@@ -1390,7 +1827,7 @@ async function handleRequest(req, res) {
   }
 
   if ((req.method === 'GET' && ['/pending', '/managed', '/allowlist'].includes(pathname)) ||
-      (req.method === 'POST' && ['/browse', '/act', '/close', '/decide', '/allowlist'].includes(pathname))) {
+      (req.method === 'POST' && ['/browse', '/find', '/act', '/close', '/decide', '/allowlist'].includes(pathname))) {
     if (!TOKEN) {
       sendJson(res, 503, {
         ok: false,
@@ -1432,7 +1869,9 @@ async function handleRequest(req, res) {
       const pending = pendingIds.get(body.id);
       if (!pending || Date.now() >= pending.expiresAt) {
         if (pending) pending.finish('timeout');
-        sendJson(res, 409, { ok: false, code: 'EXPIRED', error: 'Approval expired or already decided.' }); return;
+        const outcome = hostDecisions.get(body.id);
+        const expired = !outcome || outcome === 'timeout';
+        sendJson(res, 409, { ok: false, code: expired ? 'EXPIRED' : 'ALREADY_DECIDED', error: expired ? 'Approval expired.' : 'Approval already decided.' }); return;
       }
       if (!['allow', 'always', 'deny'].includes(body.decision)) { sendJson(res, 400, { ok: false, error: 'Invalid decision.' }); return; }
       try {
@@ -1450,6 +1889,10 @@ async function handleRequest(req, res) {
     }
     if (pathname === '/act') {
       await handleAct(req, res);
+      return;
+    }
+    if (pathname === '/find') {
+      await handleFind(req, res);
       return;
     }
     const body = await readJson(req, res);

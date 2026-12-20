@@ -1,16 +1,36 @@
 # AGENTS.md
 
+## Read-only Context Bridge
+
+- `node bridge/context/server.mjs` runs the optional loopback Context Bridge on
+  port 8767. `bridge/context/sources.mjs` defines read-only tools for local
+  Markdown notes and tasks, a Google Calendar ICS feed, and aggregate-only CSV
+  finances. Configure them with the `CONTEXT_*` variables in `.env.example`.
+- `context/user-context.json` is gitignored and bridge-authoritative;
+  `context/user-context.example.json` documents the schema. The app caches the
+  last loaded or saved context in localStorage for prompt use when offline.
+  Source data and context sent to the model leave the device through the chosen
+  AI provider. Never expose calendar feed URLs or raw finance rows in results.
+- The bridge enforces read permissions: `never`, `askFirst`, or absence from
+  `withoutAsking` blocks a source. M1 has no approval workflow or write tools.
+  Run `node --test bridge/context/*.test.mjs` for the bridge tests.
+
 ## Runtime web-domain approvals
 
 - The Web Bridge prompts for unknown HTTP(S) and WebSocket hosts in managed
   pages. The UI polls token-protected `/pending` and sends `/decide` independently
-  of the serialized browsing queue. Decisions expire after 20 seconds and fail
-  closed. Session approval lasts until the bridge restarts; permanent approvals
+  of the serialized browsing queue. Navigation decisions expire after 20 seconds;
+  subresource requests wait at most 5 seconds and fail closed. A navigation joining
+  a subresource prompt gets its own 20-second window. Session approval lasts until
+  the bridge restarts; permanent approvals
   are stored by the bridge in gitignored `bridge/web/allowlist.local.json`.
 - Settings edits use token-protected `/allowlist` individual add/remove operations;
   the bridge is authoritative, and the client serializes mutations with prompt
   decisions. `.env.local` domains remain a read-only base. Host entries include
   subdomains and are canonicalized by the bridge (IDN and trailing dots included).
+- `WEB_BRIDGE_DENYLIST` and gitignored `bridge/web/denylist.local.json` explicitly
+  deny domains and subdomains, even when an allowlist also matches. Denied requests
+  fail closed without prompting and are recorded as denied in host diagnostics.
 - `/managed` is token-protected; in CDP mode only bridge-created/adopted tabs are
   managed. Manually created tabs and CDP service workers need not be intercepted.
   Approval concerns domains only: the existing server-side action denylist remains.

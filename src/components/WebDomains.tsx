@@ -1,60 +1,49 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { decideDomain, editDomain, getBridgePrivate, type DomainLists, type PendingHost } from '../features/browse';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { editDomain, getBridgePrivate, type DomainLists } from '../features/browse';
+import { useUltron, type DomainApproval } from '../state/AppContext';
 
 const CHANGED = 'ultron-web-domains-changed';
 
-/** Always mounted, including when the user is not on the talk page. */
-export function WebDomainPrompts() {
-  const [pending, setPending] = useState<PendingHost[]>([]);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const seen = useRef(new Set<string>());
+export function DomainCard({ item }: { item: DomainApproval }) {
+  const { decideHost, dismissDomain } = useUltron();
+  const [now, setNow] = useState(Date.now());
+  const [confirmAlways, setConfirmAlways] = useState(false);
   useEffect(() => {
-    let active = true;
-    const poll = async () => {
-      const result = await getBridgePrivate<{ pending: PendingHost[] }>('/pending');
-      if (!active) return;
-      if (!result.ok) { setPending([]); return; }
-      const now = Date.now();
-      const items = result.pending.filter((item) => item.expiresAt > now);
-      if (items.some((item) => !seen.current.has(item.id))) {
-        document.title = 'Web access needs approval — Ultron';
-      }
-      seen.current = new Set(items.map((item) => item.id));
-      if (!items.length && document.title === 'Web access needs approval — Ultron') document.title = 'Ultron';
-      setPending(items);
-    };
-    void poll();
-    const id = window.setInterval(() => void poll(), 1000);
-    return () => { active = false; window.clearInterval(id); };
+    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
   }, []);
-  const current = pending[0];
-  useEffect(() => {
-    if (!current) return;
-    const timer = window.setTimeout(() => setPending((items) => items.filter((item) => item.id !== current.id)), Math.max(0, current.expiresAt - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [current]);
-  const decide = async (decision: 'allow' | 'always' | 'deny') => {
-    if (!current || busy) return;
-    setBusy(true);
-    const result = await decideDomain(current.id, decision);
-    setPending((items) => items.filter((item) => item.id !== current.id));
-    setError(!result.ok && result.code !== 'EXPIRED' ? result.error : '');
-    if (result.ok) window.dispatchEvent(new Event(CHANGED));
-    setBusy(false);
-  };
-  if (!current && !error) return null;
-  return <div className="web-domain-prompt" role="dialog" aria-label="Web domain approval" aria-live="polite">
-    {current ? <>
-      <strong>Allow web access?</strong>
-      <p><b>{current.host}</b> — {current.kind}, {current.count} request{current.count === 1 ? '' : 's'}.</p>
-      <p>Approval applies to this domain and its subdomains. Requests expire if unanswered.</p>
-      <div className="web-domain-buttons">
-        <button type="button" className="pri" disabled={busy} onClick={() => void decide('allow')}>Allow for session</button>
-        <button type="button" disabled={busy} onClick={() => void decide('always')}>Always allow</button>
-        <button type="button" disabled={busy} onClick={() => void decide('deny')}>Block</button>
+  const pending = item.status === 'pending' && item.expiresAt > now;
+  return <div className="approval-card" aria-live="polite">
+    <strong className="approval-host">{item.host}</strong>
+    <p>Web access · {item.kind} · {item.count} request{item.count === 1 ? '' : 's'}</p>
+    {pending ? <>
+      <p>Includes this domain and its subdomains. Expires in {Math.ceil((item.expiresAt - now) / 1000)}s.</p>
+      <div className="approval-safe"><button type="button" className="pri" onClick={() => void decideHost(item.id, 'deny')}>Block</button></div>
+      <div className="approval-permit">
+        <button type="button" onClick={() => void decideHost(item.id, 'allow')}>Allow for session</button>
+        {confirmAlways ? <>
+          <p>Allow this domain and its subdomains permanently?</p>
+          <button type="button" onClick={() => void decideHost(item.id, 'always')}>Confirm always allow</button>
+          <button type="button" onClick={() => setConfirmAlways(false)}>Cancel</button>
+        </> : <button type="button" onClick={() => setConfirmAlways(true)}>Always allow…</button>}
       </div>
-    </> : <><p>{error}</p><button type="button" onClick={() => setError('')}>Dismiss</button></>}
+    </> : <>
+      <p>{item.status === 'pending' ? 'Expired — no decision was made.' : item.detail || item.status}</p>
+      {item.status !== 'deciding' && <button type="button" onClick={() => dismissDomain(item.id)}>Dismiss</button>}
+    </>}
+  </div>;
+}
+
+/** One shared polling owner; only the presentation moves to the pop-out. */
+export function WebDomainPrompts() {
+  const { domainApprovals, pip } = useUltron();
+  if (pip) return null;
+  const item = domainApprovals.find((entry) => entry.status === 'pending' || entry.status === 'deciding') ?? domainApprovals[0];
+  if (!item) return null;
+  const count = domainApprovals.filter((entry) => entry.status === 'pending').length;
+  return <div className="web-domain-prompt" role="dialog" aria-label="Web domain approval">
+    <strong>Web access {count > 0 ? `· ${count} pending` : ''}</strong>
+    <DomainCard key={item.id} item={item} />
   </div>;
 }
 

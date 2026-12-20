@@ -10,9 +10,17 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "csv-parse": "^7.0.3",
+    "ical.js": "^2.2.1",
+    "mdast-util-to-string": "^4.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "three": "^0.187.0"
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "remark-stringify": "^11.0.0",
+    "three": "^0.187.0",
+    "unified": "^11.0.5"
   },
   "devDependencies": {
     "@types/react": "^19.3.4",

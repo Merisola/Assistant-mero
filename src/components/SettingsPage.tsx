@@ -12,6 +12,7 @@ import { errorMessage } from '../lib/text';
 import { useUltron } from '../state/AppContext';
 import type { BgName, FontName, PerfName, ProviderId } from '../types';
 import { WebDomainSettings } from './WebDomains';
+import { ContextSettings } from './ContextSettings';
 
 interface TestResult {
   ok: boolean;
@@ -357,10 +358,10 @@ export function SettingsPage() {
         <div className="card">
           <h3>Privacy and access</h3>
           <div className="set">
-            <span>Browsing actions per task</span>
+            <span>Tool actions per task</span>
             <input
               type="number"
-              aria-label="Browsing actions per task"
+              aria-label="Tool actions per task"
               min={1}
               max={100}
               value={settings.webStepLimit}
@@ -414,6 +415,7 @@ export function SettingsPage() {
         </div>
 
         <WebDomainSettings />
+        <ContextSettings />
         <div className="card">
           <h3>Backup</h3>
           <p className="muted" style={{ marginBottom: 10 }}>

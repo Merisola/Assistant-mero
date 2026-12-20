@@ -38,7 +38,7 @@ export function startRecognition(cb: SttCallbacks): SttSession | null {
   rec.interimResults = true;
   rec.maxAlternatives = 1;
 
-  let finalText = '';
+  let latestText = '';
   let stopped = false;
   let aborted = false;
   let ended = false;
@@ -52,7 +52,7 @@ export function startRecognition(cb: SttCallbacks): SttSession | null {
     window.clearTimeout(hardStopTimer);
     window.clearTimeout(forceTimer);
     if (aborted) return;
-    cb.onDone(finalText.replace(/\s+/g, ' ').trim());
+    cb.onDone(latestText);
   };
 
   const markEnded = () => {
@@ -62,14 +62,17 @@ export function startRecognition(cb: SttCallbacks): SttSession | null {
   };
 
   rec.onresult = (e) => {
+    if (finished) return;
+    let final = '';
     let interim = '';
-    for (let i = e.resultIndex; i < e.results.length; i++) {
+    for (let i = 0; i < e.results.length; i++) {
       const r = e.results[i];
       const t = r[0]?.transcript ?? '';
-      if (r.isFinal) finalText += t + ' ';
+      if (r.isFinal) final += t + ' ';
       else interim += t;
     }
-    if (!aborted) cb.onUpdate((finalText + interim).replace(/\s+/g, ' ').trim());
+    latestText = (final + interim).replace(/\s+/g, ' ').trim();
+    if (!aborted) cb.onUpdate(latestText);
   };
 
   rec.onerror = (e) => {

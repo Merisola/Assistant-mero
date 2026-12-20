@@ -40,7 +40,7 @@ export interface Persona {
   glyph: string;
   description: string;
   greeting: string;
-  starters: string[];
+  starters: (string | { label: string; prompt: string })[];
   voice: { pitch: number; rate: number };
   systemPrompt: string;
 }
@@ -85,6 +85,8 @@ export interface ChatItem {
   approval?: ApprovalState;
   /** Browsing tool trace rendered as a compact step card. */
   tool?: ToolTrace;
+  /** Structured lifecycle for desktop and approved web actions. */
+  actionStatus?: 'pending' | 'running' | 'done' | 'error' | 'blocked' | 'denied' | 'stopped';
 }
 
 export interface EvItem {

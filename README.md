@@ -54,6 +54,58 @@ npm run lint     # type-check only
 - **Settings & backup** — themes, accent, fonts, backgrounds, blur/dim/radius,
   perf modes, pop-out size, export/import JSON (never exports API keys).
 
+## Personal sources and standing rules — Context Bridge
+
+The optional Context Bridge exposes **read-only** tools for Markdown notes,
+Markdown checklist tasks, a Google Calendar secret ICS feed, and aggregate CSV
+finances. It runs locally and does not implement an MCP transport. Install the
+root dependencies, configure the sources you want in `.env.local`, and run:
+
+```bash
+node bridge/context/server.mjs
+```
+
+The bridge listens on `127.0.0.1:8767` and requires a token. It uses
+`CONTEXT_BRIDGE_TOKEN`, `VITE_CONTEXT_BRIDGE_TOKEN`, or
+`VITE_ACTION_BRIDGE_TOKEN`, in that order. The browser uses
+`VITE_CONTEXT_BRIDGE_TOKEN` or `VITE_ACTION_BRIDGE_TOKEN`; if a server-side
+override is set it must match. Like the other bridges, this token prevents
+cross-origin requests, not access by other local processes. Do not expose the
+bridge to the network.
+
+Set `CONTEXT_NOTES_DIR` to a Markdown directory, `CONTEXT_TASKS_FILE` to a
+Markdown checklist (`- [ ] task`), `CONTEXT_FINANCE_CSV` to a CSV file, and
+`CONTEXT_CALENDAR_ICS_URL` to the secret Google Calendar HTTPS ICS address.
+Paths can be absolute or relative to the repository. Unconfigured sources are
+not exposed as tools. A configured status does not prove a file or feed works.
+Keep these files outside the repository or explicitly gitignore them. Never
+share or commit the secret ICS URL: anyone holding it may read the calendar.
+Calendar queries use UTC date boundaries, return events starting within the
+range, expand recurrence, and are limited to 31 days and 200 events. Calendar
+authentication and refresh depend on Google; a revoked URL must be replaced.
+
+Finance CSVs must have `date,amount,currency` headers: ISO `YYYY-MM-DD`, a
+signed decimal (negative expense, positive income), and a three-letter currency
+code. Other columns are ignored. Only month-and-currency aggregates are sent to
+the AI, never raw transactions or account numbers. Currency totals are not
+converted. Review exports before use; this is not financial advice.
+
+Settings → **Context & rules** edits `context/user-context.json`; use
+`context/user-context.example.json` as the template. The file is gitignored.
+The last successfully loaded or saved context is also cached in browser
+localStorage for offline prompt use. It is sent to the selected AI provider on
+each chat turn; tool results are also sent to that provider when read. Avoid
+putting secrets in context. Clearing browser storage removes the cache, not the
+file. Rules are preferences, not a substitute for enforcement: the bridge
+enforces `read_notes`, `read_tasks`, `read_calendar`, and `read_finance` using
+`permissions.withoutAsking`, `askFirst`, and `never`. `never` and `askFirst`
+block reads; interactive approvals and all write tools are deferred. Existing
+web and desktop safeguards remain separate.
+
+Try “List my open tasks and find notes about my project”, then ask for calendar
+events or an explicit monthly finance summary. Source failures are reported,
+not simulated. Test with `node --test bridge/context/*.test.mjs`.
+
 ## Real desktop actions — Action Bridge
 
 A web page can't launch native apps on its own, so Ultron ships a tiny local
