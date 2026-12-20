@@ -42,6 +42,7 @@ export interface StreamRequest {
   system: string;
   messages: ProviderMessage[];
   apiKey: string;
+  useProxy?: boolean;
   model: string;
   temperature?: number;
   signal?: AbortSignal;

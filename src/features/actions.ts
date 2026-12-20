@@ -1,3 +1,4 @@
+import { hosted } from '../ai/serverProxy';
 const BRIDGE_URL = (import.meta.env.VITE_ACTION_BRIDGE_URL ?? 'http://127.0.0.1:8765')
   .trim()
   .replace(/\/+$/, '');
@@ -11,6 +12,7 @@ export const ACTION_BRIDGE_URL = BRIDGE_URL;
 
 /** True when the local Action Bridge answers /health. */
 export async function bridgeHealth(timeoutMs = 1500): Promise<boolean> {
+  if (hosted) return false;
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -28,6 +30,7 @@ export async function bridgeHealth(timeoutMs = 1500): Promise<boolean> {
  * The bridge maps ids to fixed commands; we never send raw commands.
  */
 export async function runAction(action: string): Promise<ActionResult> {
+  if (hosted) return { ok: false, offline: true, error: 'Local bridges only work from localhost.' };
   if (!BRIDGE_TOKEN) {
     return {
       ok: false,

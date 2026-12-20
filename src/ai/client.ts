@@ -10,6 +10,7 @@ import {
 import { geminiProvider } from './providers/gemini';
 import { openaiProvider } from './providers/openai';
 import { anthropicProvider } from './providers/anthropic';
+import { hosted } from './serverProxy';
 
 export const PROVIDERS: Record<ProviderId, ChatProvider> = {
   gemini: geminiProvider,
@@ -111,7 +112,7 @@ export async function streamChat(
       let emitted = false;
       try {
         const step = await provider.stream(
-          { system, messages, apiKey, model, temperature, signal, tools },
+          { system, messages, apiKey, useProxy: hosted && !apiKey, model, temperature, signal, tools },
           (delta) => {
             emitted = true;
             onDelta(delta);

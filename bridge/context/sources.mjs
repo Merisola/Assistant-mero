@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import ICAL from 'ical.js';
 import { parse } from 'csv-parse/sync';
 
@@ -120,6 +121,19 @@ export function createSources(config) {
           t.count++; totals.set(currency, t);
         }
         return { month, totals: [...totals.values()].map((t) => ({ ...t, income: Number(t.income.toFixed(2)), expenses: Number(t.expenses.toFixed(2)), net: Number((t.income - t.expenses).toFixed(2)) })) };
+      }),
+    ] },
+    { id: 'drafts', label: 'Local Markdown drafts', configured: Boolean(config.drafts), permission: 'draft_notes', tools: [
+      tool('notes_create_draft', 'Save a new local Markdown draft only when the user asks to save a note or report. Never overwrites or sends anything. Returns the actual saved path.', object({
+        content: { type: 'string', description: 'Complete Markdown draft, at most 12000 characters.', maxLength: 12000 },
+      }, ['content']), async ({ content }) => {
+        if (typeof content !== 'string' || !content.trim() || content.length > 12000) throw new Error('Draft content must be 1–12000 characters');
+        const directory = await fs.realpath(config.drafts);
+        if (!(await fs.stat(directory)).isDirectory()) throw new Error('Draft directory unavailable');
+        const filename = `ultron-draft-${randomUUID()}.md`;
+        const file = path.join(directory, filename);
+        await fs.writeFile(file, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+        return { path: file, filename };
       }),
     ] },
   ];

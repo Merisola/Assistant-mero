@@ -18,7 +18,7 @@ const setting = (key) => (process.env[key] ?? envFile[key] ?? '').trim();
 const token = setting('CONTEXT_BRIDGE_TOKEN') || setting('VITE_CONTEXT_BRIDGE_TOKEN') || setting('VITE_ACTION_BRIDGE_TOKEN');
 const port = Number(setting('CONTEXT_BRIDGE_PORT') || 8767);
 const resolve = (value) => value ? path.resolve(root, value) : '';
-const sources = createSources({ notes: resolve(setting('CONTEXT_NOTES_DIR')), tasks: resolve(setting('CONTEXT_TASKS_FILE')), finance: resolve(setting('CONTEXT_FINANCE_CSV')), calendar: setting('CONTEXT_CALENDAR_ICS_URL') });
+const sources = createSources({ notes: resolve(setting('CONTEXT_NOTES_DIR')), tasks: resolve(setting('CONTEXT_TASKS_FILE')), finance: resolve(setting('CONTEXT_FINANCE_CSV')), calendar: setting('CONTEXT_CALENDAR_ICS_URL'), drafts: resolve(setting('CONTEXT_DRAFTS_DIR')) });
 const contextFile = path.join(root, 'context', 'user-context.json');
 const emptyContext = { version: 1, profile: { name: '', timezone: '', locale: '' }, routines: [], priorities: [], constraints: [], permissions: { withoutAsking: ['read_notes', 'read_tasks', 'read_calendar', 'read_finance'], askFirst: [], never: [] }, instructions: '' };
 const validContext = (c) => c && typeof c === 'object' && !Array.isArray(c) && c.version === 1 && c.profile && typeof c.profile === 'object' && ['name', 'timezone', 'locale'].every((k) => typeof c.profile[k] === 'string') && ['routines', 'priorities', 'constraints'].every((k) => Array.isArray(c[k]) && c[k].every((v) => typeof v === 'string')) && c.permissions && ['withoutAsking', 'askFirst', 'never'].every((k) => Array.isArray(c.permissions[k]) && c.permissions[k].every((v) => typeof v === 'string')) && typeof c.instructions === 'string' && JSON.stringify(c).length <= 16000;
@@ -37,7 +37,7 @@ function validateArgs(schema, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
   if (Object.keys(args).some((key) => !Object.hasOwn(schema.properties, key))) return false;
   if ((schema.required || []).some((key) => !Object.hasOwn(args, key))) return false;
-  return Object.entries(args).every(([key, value]) => typeof value === schema.properties[key].type && (typeof value !== 'string' || (value.trim().length > 0 && value.length <= 500)));
+  return Object.entries(args).every(([key, value]) => typeof value === schema.properties[key].type && (typeof value !== 'string' || (value.trim().length > 0 && value.length <= (schema.properties[key].maxLength ?? 500))));
 }
 const server = http.createServer(async (req, res) => {
   try {
@@ -65,10 +65,10 @@ const server = http.createServer(async (req, res) => {
       const entry = source?.tools.find((t) => t.name === data.name);
       if (!entry || !validateArgs(entry.parameters, data.args)) return respond(res, 400, { ok: false, error: 'Unknown tool or invalid arguments' });
       const context = await getContext();
-      const permission = `read_${source.id === 'finances' ? 'finance' : source.id}`;
-      if (context.permissions.never.includes(permission) || context.permissions.askFirst.includes(permission) || !context.permissions.withoutAsking.includes(permission)) return respond(res, 403, { ok: false, error: 'Source read is not permitted without asking; approvals are not available yet.' });
+      const permission = source.permission || `read_${source.id === 'finances' ? 'finance' : source.id}`;
+      if (context.permissions.never.includes(permission) || context.permissions.askFirst.includes(permission) || !context.permissions.withoutAsking.includes(permission)) return respond(res, 403, { ok: false, error: 'Source operation is not permitted without asking; approvals are not available yet.' });
       try { const result = await entry.handler(data.args); return respond(res, 200, { ok: true, source: source.id, fetchedAt: new Date().toISOString(), result }); }
-      catch (error) { console.error(`Context source ${source.id} failed:`, error.message); return respond(res, 502, { ok: false, error: `Could not read ${source.label}. Check its configuration and data.` }); }
+      catch (error) { console.error(`Context source ${source.id} failed:`, error.message); return respond(res, 502, { ok: false, error: `Could not access ${source.label}. Check its configuration and data.` }); }
     }
     respond(res, 404, { ok: false, error: 'Not found' });
   } catch { if (!res.headersSent) respond(res, 400, { ok: false, error: 'Invalid request or context file' }); else res.end(); }

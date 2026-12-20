@@ -8,6 +8,7 @@ import {
   type ToolCall,
 } from '../types';
 import { httpError, readSSE } from '../sse';
+import { proxyRequest } from '../serverProxy';
 
 const URL = 'https://api.openai.com/v1/chat/completions';
 
@@ -108,11 +109,12 @@ export const openaiProvider: ChatProvider = {
       }));
     }
 
-    const res = await fetch(URL, {
+    const proxy = req.useProxy ? proxyRequest('openai', req.model) : null;
+    const res = await fetch(proxy?.url || URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${req.apiKey}`,
+        ...(proxy ? proxy.headers : { Authorization: `Bearer ${req.apiKey}` }),
       },
       body: JSON.stringify(body),
       signal: req.signal,

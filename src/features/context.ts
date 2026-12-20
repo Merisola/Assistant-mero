@@ -1,4 +1,5 @@
 import type { ToolDefinition } from '../ai/types';
+import { hosted } from '../ai/serverProxy';
 
 const BASE = (import.meta.env.VITE_CONTEXT_BRIDGE_URL || 'http://127.0.0.1:8767').replace(/\/+$/, '');
 const TOKEN = (import.meta.env.VITE_CONTEXT_BRIDGE_TOKEN || import.meta.env.VITE_ACTION_BRIDGE_TOKEN || '').trim();
@@ -25,6 +26,7 @@ export function cachedContext(): UserContext {
 }
 function cache(value: UserContext) { try { localStorage.setItem(CACHE, JSON.stringify(value)); } catch { /* unavailable */ } }
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (hosted) throw new Error('Local bridges only work from localhost.');
   if (!TOKEN) throw new Error('Context Bridge token is not configured.');
   const res = await fetch(BASE + path, { ...options, headers: { 'Content-Type': 'application/json', 'X-Action-Token': TOKEN }, signal: options.signal || AbortSignal.timeout(4000), cache: 'no-store' });
   const data = await res.json();

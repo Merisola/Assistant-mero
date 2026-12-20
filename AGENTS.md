@@ -1,18 +1,21 @@
 # AGENTS.md
 
-## Read-only Context Bridge
+## Context Bridge
 
 - `node bridge/context/server.mjs` runs the optional loopback Context Bridge on
-  port 8767. `bridge/context/sources.mjs` defines read-only tools for local
-  Markdown notes and tasks, a Google Calendar ICS feed, and aggregate-only CSV
-  finances. Configure them with the `CONTEXT_*` variables in `.env.example`.
+  port 8767. `bridge/context/sources.mjs` defines read tools for local Markdown
+  notes and tasks, a Google Calendar ICS feed, aggregate-only CSV finances, and
+  an opt-in local draft tool. Configure them with the `CONTEXT_*` variables in
+  `.env.example`.
 - `context/user-context.json` is gitignored and bridge-authoritative;
   `context/user-context.example.json` documents the schema. The app caches the
   last loaded or saved context in localStorage for prompt use when offline.
   Source data and context sent to the model leave the device through the chosen
   AI provider. Never expose calendar feed URLs or raw finance rows in results.
-- The bridge enforces read permissions: `never`, `askFirst`, or absence from
-  `withoutAsking` blocks a source. M1 has no approval workflow or write tools.
+- The bridge enforces source permissions: `never`, `askFirst`, or absence from
+  `withoutAsking` blocks a source. There is no approval workflow. Drafts require
+  explicit `draft_notes` permission and an existing `CONTEXT_DRAFTS_DIR`; each
+  operation creates a uniquely named Markdown file without overwriting.
   Run `node --test bridge/context/*.test.mjs` for the bridge tests.
 
 ## Runtime web-domain approvals

@@ -8,6 +8,7 @@ import {
   type ToolCall,
 } from '../types';
 import { httpError, readSSE } from '../sse';
+import { proxyRequest } from '../serverProxy';
 
 const BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
@@ -78,7 +79,8 @@ export const geminiProvider: ChatProvider = {
   defaultModel: DEFAULT_MODELS.gemini,
 
   async stream(req: StreamRequest, onDelta: (text: string) => void) {
-    const url = `${BASE}/${encodeURIComponent(req.model)}:streamGenerateContent?alt=sse`;
+    const proxy = req.useProxy ? proxyRequest('gemini', req.model) : null;
+    const url = proxy?.url || `${BASE}/${encodeURIComponent(req.model)}:streamGenerateContent?alt=sse`;
     const body: Record<string, unknown> = {
       contents: toContents(req.messages),
       generationConfig: {},
@@ -103,7 +105,7 @@ export const geminiProvider: ChatProvider = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-goog-api-key': req.apiKey,
+        ...(proxy ? proxy.headers : { 'x-goog-api-key': req.apiKey }),
       },
       body: JSON.stringify(body),
       signal: req.signal,

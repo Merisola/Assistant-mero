@@ -8,6 +8,7 @@ import {
   type ToolCall,
 } from '../types';
 import { httpError, readSSE } from '../sse';
+import { proxyRequest } from '../serverProxy';
 
 const URL = 'https://api.anthropic.com/v1/messages';
 
@@ -72,11 +73,12 @@ export const anthropicProvider: ChatProvider = {
       }));
     }
 
-    const res = await fetch(URL, {
+    const proxy = req.useProxy ? proxyRequest('anthropic', req.model) : null;
+    const res = await fetch(proxy?.url || URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-api-key': req.apiKey,
+        ...(proxy ? proxy.headers : { 'x-api-key': req.apiKey }),
         'anthropic-version': '2023-06-01',
         // Required for calling the Anthropic API directly from a browser.
         'anthropic-dangerous-direct-browser-access': 'true',

@@ -15,7 +15,7 @@ npm install
 npm run dev      # http://localhost:5173
 ```
 
-A Gemini key is already wired through `.env.local` (`VITE_GEMINI_API_KEY`), so
+A Gemini key can be configured in `.env.local` (`VITE_GEMINI_API_KEY`), so
 chat works out of the box. You can also paste any provider key in
 **Settings → AI provider** (stored only in this browser).
 
@@ -24,6 +24,33 @@ npm run build    # type-check + production build into dist/
 npm run preview  # serve the production build
 npm run lint     # type-check only
 ```
+
+## Deploy to Vercel
+
+Import this repository as a Vite project. The build command is `npm run build`
+and the output directory is `dist`. Configure these **server-side** environment
+variables in Vercel for each deployment environment:
+
+- `GEMINI_API_KEY`, `OPENAI_API_KEY`, and/or `ANTHROPIC_API_KEY`.
+- `ULTRON_ACCESS_KEY`: a long random shared access key. Enter it in Settings.
+- `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`: an Upstash Redis
+  REST endpoint and token for the shared access limiter.
+
+The proxy refuses requests if its access key or limiter is missing or if the
+limiter is unreachable. It allows 20 attempts per address per ten minutes;
+successful requests also count. The access key is stored in browser localStorage,
+not exported settings. A provider key pasted in Settings takes precedence and is
+sent directly to that provider. Never set `VITE_*_API_KEY` on Vercel: Vite would
+embed it in the public bundle and the build guard rejects it. Do not set bridge
+tokens on Vercel. Local bridges only work from localhost; the hosted app does not
+contact them. Voice and screen sharing remain subject to browser permissions.
+
+**Billing:** configure a spending cap or usage quota independently in each provider's
+billing console. This application does not enforce a monetary cap, and provider
+budget alerts may not be hard limits. Verify each provider's actual limit behavior
+before enabling paid keys. The access limiter is not a spending cap. Protect all
+deployments with Vercel Authentication for additional access control. Vercel's
+function request-size limit can affect long chats with images.
 
 ## What's real
 
@@ -56,9 +83,9 @@ npm run lint     # type-check only
 
 ## Personal sources and standing rules — Context Bridge
 
-The optional Context Bridge exposes **read-only** tools for Markdown notes,
+The optional Context Bridge exposes read tools for Markdown notes,
 Markdown checklist tasks, a Google Calendar secret ICS feed, and aggregate CSV
-finances. It runs locally and does not implement an MCP transport. Install the
+finances, plus an opt-in tool for saving new local Markdown drafts. It runs locally and does not implement an MCP transport. Install the
 root dependencies, configure the sources you want in `.env.local`, and run:
 
 ```bash
@@ -99,8 +126,16 @@ putting secrets in context. Clearing browser storage removes the cache, not the
 file. Rules are preferences, not a substitute for enforcement: the bridge
 enforces `read_notes`, `read_tasks`, `read_calendar`, and `read_finance` using
 `permissions.withoutAsking`, `askFirst`, and `never`. `never` and `askFirst`
-block reads; interactive approvals and all write tools are deferred. Existing
+block operations; interactive approvals are deferred. Existing
 web and desktop safeguards remain separate.
+
+To allow saving reports or research as new local Markdown files, create a dedicated
+directory outside the repository, set `CONTEXT_DRAFTS_DIR` to it, and add
+`draft_notes` to `permissions.withoutAsking` in Settings → Context & rules. The
+permission is off by default; `never` or `askFirst` overrides it and blocks the
+operation. The bridge generates unique filenames, never overwrites existing files,
+and returns the saved path. Drafts are local files, not sent messages. Their
+contents and tool results are sent to the selected AI provider during the turn.
 
 Try “List my open tasks and find notes about my project”, then ask for calendar
 events or an explicit monthly finance summary. Source failures are reported,

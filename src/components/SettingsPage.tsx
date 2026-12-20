@@ -1,4 +1,5 @@
-import { useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { hosted, proxyAccessKey, proxyProviders, setProxyAccessKey } from '../ai/serverProxy';
 import { PROVIDER_LIST, providerFor, streamChat } from '../ai/client';
 import {
   DEFAULT_MODELS,
@@ -23,6 +24,9 @@ export function SettingsPage() {
   const { page, settings, updateSettings, replaceSettings, resetSettings, toast, logEvent } =
     useUltron();
   const [testing, setTesting] = useState(false);
+  const [accessKey, setAccessKey] = useState(proxyAccessKey);
+  const [serverReady, setServerReady] = useState(false);
+  useEffect(() => { if (hosted) void proxyProviders().then((p) => setServerReady(!!p?.[settings.provider])); }, [settings.provider]);
   const [result, setResult] = useState<TestResult | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -34,10 +38,10 @@ export function SettingsPage() {
     const snapshot = settings;
     const p = providerFor(snapshot.provider);
     const apiKey = keyFor(snapshot);
-    if (!apiKey) {
+    if (!apiKey && !(hosted && accessKey)) {
       setResult({
         ok: false,
-        msg: `No API key. Paste one above or set ${p.envName} in .env.local.`,
+        msg: hosted ? 'Add a provider key or deployment access key.' : `No API key. Paste one above or set ${p.envName} in .env.local.`,
       });
       return;
     }
@@ -168,8 +172,10 @@ export function SettingsPage() {
               }}
             />
           </div>
+          {hosted && <div className="set"><span>Deployment access key</span><input type="password" aria-label="Deployment access key" autoComplete="off" value={accessKey} onChange={(e) => { setAccessKey(e.target.value); setProxyAccessKey(e.target.value); }} /></div>}
+          {hosted && <p className="muted">{serverReady ? 'Server key configured for this provider.' : 'Server key unavailable for this provider.'} A pasted provider key takes precedence over the server key. Access key is stored in this browser and is not exported.</p>}
           <p className="muted" style={{ marginTop: 8 }}>
-            Leave the key blank to use <code>{provider.envName}</code> from <code>.env.local</code>. A key
+            {!hosted && <>Leave the key blank to use <code>{provider.envName}</code> from <code>.env.local</code>. </>}A key
             typed here is stored only in this browser (localStorage) and is never exported.{' '}
             <a href={provider.docsUrl} target="_blank" rel="noreferrer" style={{ color: 'var(--ac)' }}>
               Get a {provider.label} key
@@ -393,6 +399,7 @@ export function SettingsPage() {
             </select>
           </div>
           <p className="muted" style={{ marginTop: 6 }}>
+            {hosted && <>Local bridges only work from localhost. </>}
             Approved actions go to the local Action Bridge (127.0.0.1) through a strict allowlist —
             Calculator, Notepad, File Explorer, Downloads folder, or one fixed custom script. If the
             bridge isn&apos;t running, nothing is opened and the card says so honestly.

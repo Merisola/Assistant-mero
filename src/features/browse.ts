@@ -1,4 +1,5 @@
 import type { MessagePart, ToolDefinition } from '../ai/types';
+import { hosted } from '../ai/serverProxy';
 
 const BASE = (import.meta.env.VITE_WEB_BRIDGE_URL ?? 'http://127.0.0.1:8766')
   .trim()
@@ -14,6 +15,7 @@ export const WEB_BRIDGE_URL = BASE;
 export interface PendingHost { id: string; host: string; kind: string; count: number; expiresAt: number }
 export interface DomainLists { base: string[]; extra: string[]; session: string[] }
 export async function getBridgePrivate<T>(path: string): Promise<WebResult<T>> {
+  if (hosted) return { ok: false, error: 'Local bridges only work from localhost.' };
   if (!TOKEN) return { ok: false, error: 'Web Bridge token is not configured.' };
   try {
     const res = await fetch(`${BASE}${path}`, { headers: { 'X-Action-Token': TOKEN }, cache: 'no-store', signal: AbortSignal.timeout(3000) });
@@ -98,6 +100,7 @@ const NO_CDP: WebCdpHealth = { enabled: false, endpoint: '', attached: false, av
 
 /** True when the local Web Bridge answers /health. Also returns its allowlist and mode. */
 export async function webBridgeHealth(timeoutMs = 1500): Promise<WebHealth> {
+  if (hosted) return { ok: false, allowlist: [], cdp: NO_CDP };
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -143,6 +146,7 @@ async function postBridge<T>(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<WebResult<T>> {
+  if (hosted) return { ok: false, error: 'Local bridges only work from localhost.' };
   if (!TOKEN) {
     return {
       ok: false,

@@ -5,6 +5,7 @@ import { bridgeHealth } from '../features/actions';
 import { contextHealth } from '../features/context';
 import { webBridgeHealth, WEB_CDP_HINT } from '../features/browse';
 import { useUltron } from '../state/AppContext';
+import { hosted, proxyAccessKey, proxyProviders } from '../ai/serverProxy';
 
 export function RightRail() {
   const {
@@ -19,6 +20,10 @@ export function RightRail() {
     settings,
   } = useUltron();
   const [memText, setMemText] = useState('');
+  const [serverReady, setServerReady] = useState(false);
+  const [accessKey, setAccessKey] = useState(proxyAccessKey);
+  useEffect(() => { if (hosted) void proxyProviders().then((p) => setServerReady(!!p?.[settings.provider])); }, [settings.provider]);
+  useEffect(() => { const update = () => setAccessKey(proxyAccessKey()); window.addEventListener('ultron-proxy-change', update); return () => window.removeEventListener('ultron-proxy-change', update); }, []);
   const [bridge, setBridge] = useState<'checking' | 'online' | 'offline'>('checking');
   const [contextBridge, setContextBridge] = useState<'checking' | 'online' | 'offline'>('checking');
   const [webBridge, setWebBridge] = useState<{
@@ -160,8 +165,9 @@ export function RightRail() {
           device when you send a message.
         </p>
         <p style={{ marginTop: 6 }}>
-          {hasKey ? 'API key is ready.' : 'No API key yet — add one in Settings.'}
+          {hasKey ? 'API key is ready.' : hosted && serverReady ? (accessKey ? 'Server key configured; access key entered.' : 'Server key configured — add the access key in Settings.') : 'No API key yet — add one in Settings.'}
         </p>
+        {hosted ? <p>Local bridges only work from localhost.</p> : <>
         <p style={{ marginTop: 6 }}>
           Action Bridge:{' '}
           <span
@@ -182,6 +188,7 @@ export function RightRail() {
         <p style={{ marginTop: 6 }}>
           Context Bridge: <span className={contextBridge === 'online' ? 'testres ok' : contextBridge === 'offline' ? 'testres bad' : 'muted'}>{contextBridge === 'offline' ? 'offline — run "node bridge/context/server.mjs"' : contextBridge}</span>
         </p>
+        </>}
       </div>
     </aside>
   );

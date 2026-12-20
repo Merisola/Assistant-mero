@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { cachedContext, contextHealth, loadContext, saveContext, type ContextSource, type UserContext } from '../features/context';
+import { hosted } from '../ai/serverProxy';
 
 export function ContextSettings() {
   const [draft, setDraft] = useState(() => JSON.stringify(cachedContext(), null, 2));
@@ -13,7 +14,7 @@ export function ContextSettings() {
       setSources(health.sources);
       setDraft(JSON.stringify(context, null, 2));
       setStatus('Online. Rules loaded from the local file.');
-    }).catch(() => { if (active) setStatus('Bridge offline or unavailable. Showing cached rules; start the bridge to save.'); });
+    }).catch(() => { if (active) setStatus(hosted ? 'Local bridges only work from localhost.' : 'Bridge offline or unavailable. Showing cached rules; start the bridge to save.'); });
     return () => { active = false; };
   }, []);
   const save = async () => {
@@ -28,7 +29,7 @@ export function ContextSettings() {
   };
   return <div className="card">
     <h3>Context &amp; rules</h3>
-    <p className="muted">Rules are sent to your AI provider with each message. The bridge enforces read permissions; asking first blocks reads until approvals are supported. Changes must be saved while the bridge is online.</p>
+    <p className="muted">Rules are sent to your AI provider with each message. The bridge enforces source permissions; asking first blocks operations until approvals are supported. Changes must be saved while the bridge is online.</p>
     <p aria-live="polite">{status}</p>
     {sources.length > 0 && <ul>{sources.map((source) => <li key={source.id}>{source.label}: {source.configured ? 'configured' : 'not configured'}</li>)}</ul>}
     <label htmlFor="user-context">User context JSON</label>
